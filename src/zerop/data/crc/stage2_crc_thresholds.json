@@ -8,13 +8,13 @@
     "stage1_topk": 4096,
     "alpha_grid": [0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.4, 0.5],
     "panels": {
-      "scope_aa14": "SCOPe40 999 calibration queries, aa_weight=1.4",
-      "scope_aa00": "SCOPe40 999 calibration queries, aa_weight=0.0",
-      "cath_aa14": "CATH S40 1,000 calibration queries, aa_weight=1.4",
-      "cath_aa00": "CATH S40 1,000 calibration queries, aa_weight=0.0"
+      "scope_aa14_legacy": "SCOPe40 999 calibration queries, aa_weight=1.4",
+      "scope_aa00_legacy": "SCOPe40 999 calibration queries, aa_weight=0.0",
+      "cath_aa14_legacy": "CATH S40 1,000 calibration queries, aa_weight=1.4",
+      "cath_aa00_legacy": "CATH S40 1,000 calibration queries, aa_weight=0.0"
     }
   },
-  "scope_aa14": {
+  "scope_aa14_legacy": {
     "sfam_excl": {
       "n_queries_total": 999,
       "n_eligible_queries": 999,
@@ -301,7 +301,7 @@
       }
     }
   },
-  "scope_aa00": {
+  "scope_aa00_legacy": {
     "sfam_excl": {
       "n_queries_total": 999,
       "n_eligible_queries": 999,
@@ -588,7 +588,7 @@
       }
     }
   },
-  "cath_aa14": {
+  "cath_aa14_legacy": {
     "sfam_excl": {
       "n_queries_total": 1000,
       "n_eligible_queries": 948,
@@ -869,7 +869,7 @@
       }
     }
   },
-  "cath_aa00": {
+  "cath_aa00_legacy": {
     "sfam_excl": {
       "n_queries_total": 1000,
       "n_eligible_queries": 948,

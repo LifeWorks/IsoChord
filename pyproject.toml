@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "zerop"
-version = "0.1.0"
+version = "2.0.0"
 description = "Zero-parameter protein structure search: 55D polymer-null descriptors, 512D Stage-1 vectors, SIMD Smith-Waterman."
 readme = "README.md"
 license = { text = "MIT" }
@@ -26,7 +26,7 @@ zerop = "zerop.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-"zerop.data" = ["*.npy", "sva/*.csv", "crc/*.json"]
+"zerop.data" = ["*.npy", "sva/*.csv", "cqr/*.json", "crc/*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

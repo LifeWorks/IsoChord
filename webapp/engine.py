@@ -411,7 +411,10 @@ def _extract_chain_pdb_from_text(text: str, filename: str, chain: str | None) ->
     if S.is_cif_path(filename):
         import gemmi
         st = gemmi.read_structure_string(text)
-        st.setup_entities()
+        if not len(st):
+            return ""
+        entity_types = {e.name: e.entity_type for e in st.entities}
+        subchain_types = {sub: e.entity_type for e in st.entities for sub in e.subchains}
         model = st[0]
         target_ch = None
         for ch in model:
@@ -424,11 +427,19 @@ def _extract_chain_pdb_from_text(text: str, filename: str, chain: str | None) ->
         serial = 1
         resi = 0
         for r in target_ch:
+            atoms = {a.name for a in r}
+            if "CA" not in atoms:
+                continue
             if r.het_flag == "H":
-                continue
-            has_ca = any(a.name == "CA" for a in r)
-            if not has_ca:
-                continue
+                if r.name != "MSE":
+                    continue
+                entity_type = entity_types.get(r.entity_id, subchain_types.get(r.subchain, r.entity_type))
+                if entity_type == gemmi.EntityType.Unknown:
+                    if r.label_seq is None and not {"N", "CA", "C"} <= atoms:
+                        continue
+                elif entity_type != gemmi.EntityType.Polymer:
+                    continue
+            resname = "MET" if r.name == "MSE" else r.name[:3]
             resi += 1
             seen = {}
             for a in r:
@@ -438,7 +449,7 @@ def _extract_chain_pdb_from_text(text: str, filename: str, chain: str | None) ->
                 el = a.element.name if a.element else aname[0]
                 an = f" {aname:<3s}" if len(aname) < 4 else aname[:4]
                 lines.append(
-                    f"ATOM  {serial:5d} {an} {r.name[:3]:>3s} A{resi:4d}    "
+                    f"ATOM  {serial:5d} {an} {resname:>3s} A{resi:4d}    "
                     f"{a.pos.x:8.3f}{a.pos.y:8.3f}{a.pos.z:8.3f}{a.occ:6.2f}{a.b_iso:6.2f}          {el:>2s}  "
                 )
                 serial += 1
@@ -448,9 +459,7 @@ def _extract_chain_pdb_from_text(text: str, filename: str, chain: str | None) ->
     # PDB text: filter first model + chosen chain, renumber residues 1..L to match path indices
     lines = []
     seen_model = False
-    res_map: dict[tuple[str, str, str], int] = {}
-    serial = 1
-    first_chain = None
+    residues: dict[tuple[str, str, str, str], dict[str, tuple[float, str]]] = {}
     for line in text.splitlines():
         rec = line[:6]
         if rec.startswith("MODEL"):
@@ -460,25 +469,35 @@ def _extract_chain_pdb_from_text(text: str, filename: str, chain: str | None) ->
             continue
         if rec.startswith("ENDMDL"):
             break
-        if rec != "ATOM  ":
+        resname = line[17:20]
+        if (rec != "ATOM  " and (rec != "HETATM" or resname != "MSE")) or len(line) < 54:
             continue
         ch = line[21]
+        if chain is not None and ch != chain:
+            continue
+        atom = line[12:16].strip()
+        try:
+            occ = float(line[54:60])
+        except ValueError:
+            occ = 1.0
+        key = (ch, line[22:26], line[26], rec)
+        atoms = residues.setdefault(key, {})
+        if atom not in atoms or occ > atoms[atom][0]:
+            atoms[atom] = (occ, line)
+    serial = 1
+    resi = 0
+    for (ch, *_), atoms in residues.items():
+        if "CA" not in atoms:
+            continue
         if chain is None:
-            if first_chain is None:
-                first_chain = ch
-            if ch != first_chain:
-                continue
-        elif ch != chain:
+            chain = ch
+        if ch != chain:
             continue
-        alt = line[16]
-        if alt not in (" ", "A", "1"):
-            continue
-        key = (ch, line[22:26], line[26])
-        if key not in res_map:
-            res_map[key] = len(res_map) + 1
-        rnum = res_map[key]
-        lines.append(f"ATOM  {serial:5d}{line[11:16]} {line[17:21]}A{rnum:4d} {line[27:]}")
-        serial += 1
+        resi += 1
+        for _, line in atoms.values():
+            resname = "MET" if line[17:20] == "MSE" else line[17:20]
+            lines.append(f"ATOM  {serial:5d}{line[11:16]} {resname} A{resi:4d} {line[27:]}")
+            serial += 1
     lines.append("END")
     return "\n".join(lines) + "\n"
 
@@ -532,20 +551,22 @@ class MmapGallery:
         self.kind: str = spec.get("kind", "generic")  # scope | cath | afdb | generic
         self.description: str = spec.get("description", "")
         self.prefix = Path(spec["prefix"])
+        # "sva_table" names the panel/weight (e.g. scope_aa14). The default (MIT --rescore3d)
+        # table and its paper-v1 *_legacy twin are both loaded; the engine picks by 3D score.
         self.sva_table: str | None = spec.get("sva_table")
-        self.sva = cal.SVALookup(self.sva_table) if self.sva_table else None
+        self.sva = cal.SVALookup(self.sva_table, mode="mit") if self.sva_table else None
+        self.sva_legacy = cal.SVALookup(self.sva_table, mode="legacy") if self.sva_table else None
         self.default_topk: int = int(spec.get("default_topk", 1000))
         self.stage1_max_k: int = max(0, int(spec.get("stage1_max_k", 0)))
 
-        self._f_meta = open(f"{self.prefix}.meta", "rb")
-        self._m_meta = mmap.mmap(self._f_meta.fileno(), 0, access=mmap.ACCESS_READ)
-        self._f_aa = open(f"{self.prefix}.aa", "rb")
-        self._m_aa = mmap.mmap(self._f_aa.fileno(), 0, access=mmap.ACCESS_READ)
+        self._f_meta = self._m_meta = None
+        self._f_aa = self._m_aa = None
+        self._f_ca = self._m_ca = None
         ca_d16_path = Path(f"{self.prefix}.ca_d16")
         opened_d16_ext = ca_d16_path.exists()
         ca_path = ca_d16_path if opened_d16_ext else Path(f"{self.prefix}.ca")
-        self._f_ca = open(ca_path, "rb")
-        self._m_ca = mmap.mmap(self._f_ca.fileno(), 0, access=mmap.ACCESS_READ)
+        self._ca_path = ca_path
+        self._open_mmaps()
 
         hdr = struct.unpack_from(_DB_HDR_FMT, self._m_meta, 0)
         if not hdr[0].startswith(b"0PDBv4"):
@@ -584,7 +605,7 @@ class MmapGallery:
                 _CA_D16_HDR_FMT, self._m_ca, 0
             )
             if (
-                ver != 1
+                ver not in (1, 2)
                 or c_ndoms != self.n_doms
                 or c_tres != self.total_res
                 or not math.isfinite(c_scale)
@@ -602,6 +623,8 @@ class MmapGallery:
             self._ca_deltas_off = _CA_D16_HDR_SIZE + self.n_doms * 12
             jumps_off = (self._ca_deltas_off + self.total_res * 6 + 7) & ~7
             need = jumps_off + c_njumps * _CA_D16_JUMP_SIZE
+            if ver == 2:
+                need += (self.total_res + 7) // 8
             if len(self._m_ca) < need:
                 raise ValueError(f"Truncated 0PCAD16 file {ca_path}")
             prev_gidx = -1
@@ -635,7 +658,62 @@ class MmapGallery:
         self._zip_lock = threading.Lock()
         self._fetch_pdb_cached = functools.lru_cache(maxsize=256)(self._fetch_remote_pdb)
 
+    def _open_mmap_pair(self, path: Path, fattr: str, mattr: str) -> None:
+        f = getattr(self, fattr)
+        if f is None or f.closed:
+            f = open(path, "rb")
+            setattr(self, fattr, f)
+        if getattr(self, mattr) is None:
+            setattr(self, mattr, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ))
+
+    def _open_mmaps(self) -> None:
+        self._open_mmap_pair(Path(f"{self.prefix}.meta"), "_f_meta", "_m_meta")
+        self._open_mmap_pair(Path(f"{self.prefix}.aa"), "_f_aa", "_m_aa")
+        self._open_mmap_pair(self._ca_path, "_f_ca", "_m_ca")
+
+    def close_mmaps(self) -> None:
+        """Close the DB mmap/file descriptors while keeping the parsed domain catalog in RAM.
+
+        Idempotent. The 0PCAD16 jump tables and offsets are small Python lists/scalars and stay
+        in memory; only the OS-backed mappings are released.
+        """
+        errors = []
+        for attr in ("_m_meta", "_m_aa", "_m_ca"):
+            m = getattr(self, attr, None)
+            if m is not None:
+                try:
+                    m.close()
+                except Exception as e:
+                    errors.append(f"{attr}: {e}")
+                else:
+                    setattr(self, attr, None)
+        for attr in ("_f_meta", "_f_aa", "_f_ca"):
+            f = getattr(self, attr, None)
+            if f is not None:
+                try:
+                    f.close()
+                except Exception as e:
+                    errors.append(f"{attr}: {e}")
+                else:
+                    setattr(self, attr, None)
+        if hasattr(self, "_ca_d16"):
+            self._ca_d16 = None
+        if errors:
+            raise RuntimeError("could not close gallery mmaps: " + "; ".join(errors))
+
+    def reopen_mmaps(self) -> None:
+        """Reopen the DB mappings without re-parsing the (potentially millions of) domain names."""
+        if self._m_meta is not None and self._m_aa is not None and self._m_ca is not None:
+            return
+        self._open_mmaps()
+        if len(self._m_meta) < _DB_HDR_SIZE or not self._m_meta[:8].startswith(b"0PDBv4"):
+            raise ValueError(f"Invalid 0p mmap header in {self.prefix}.meta after reopen")
+        if self._ca_is_d16 and (len(self._m_ca) < _CA_D16_HDR_SIZE or self._m_ca[:8] != _CA_D16_MAGIC):
+            raise ValueError(f"Missing 0PCAD16 magic in {self._ca_path} after reopen")
+
     def get_seq_ca(self, sid: str) -> tuple[str, np.ndarray]:
+        if self._m_aa is None or self._m_ca is None:
+            raise RuntimeError("gallery mmaps are closed; call reopen_mmaps() first")
         res_off, L = self.records[sid]
         aa_bytes = self._m_aa[res_off : res_off + L]
         seq = "".join(_B62_ARR[b] if b < 20 else "A" for b in aa_bytes)
@@ -651,7 +729,7 @@ class MmapGallery:
         ).copy()
         deltas = np.frombuffer(
             self._m_ca, dtype=np.int16, count=3 * L, offset=self._ca_deltas_off + res_off * 6
-        ).reshape(3, L)
+        ).reshape(3, L).copy()
         ca = np.empty((L, 3), dtype=np.float32)
         ca[0] = anchor
         if L == 1:
@@ -1609,11 +1687,40 @@ class FastZeroPEngine:
         if not self.galleries:
             raise RuntimeError("No valid 0p mmap databases configured")
 
-        # Verify binary has TM-align support for --rescore3d (exits 0 and prints "1" or "0")
+        # Capability probes (each exits 0 and prints "1" or "0").
+        #   --has-tmalign:   Foldseek TM-align compiled in -> paper-v1 --rescore3d-legacy, which is
+        #                    what the shipped SVA tables were fit on.
+        #   --has-rescore3d: pure-MIT --rescore3d (sw*sqrt(TM_ms*lrLDDT)); every current build.
         r = subprocess.run([self.binary, "--has-tmalign"], capture_output=True, text=True)
         self.has_tmalign = (r.returncode == 0 and r.stdout.strip() == "1")
+        r = subprocess.run([self.binary, "--has-rescore3d"], capture_output=True, text=True)
+        out = r.stdout.strip() if r.returncode == 0 else ""
+        self.has_rescore3d = (out == "1") if out in ("0", "1") else self.has_tmalign
+        # TM-align builds keep the paper-v1 score (legacy SVA tables); MIT builds use the MIT
+        # score (MIT SVA tables). Both are calibrated.
+        self.rescore3d_flag = "--rescore3d-legacy" if self.has_tmalign else "--rescore3d"
         # Warm up fixed random projectors once at startup
         pool.projectors()
+
+    @property
+    def sva_valid(self) -> bool:
+        """True when this engine's 3D profile matches the scores an SVA table was fit on.
+
+        MIT --rescore3d: scalar and --vec3d (max |dp| < 0.005 vs scalar on the calibration
+        panels); --tm-fast1 does not affect the MIT score.
+        Legacy --rescore3d-legacy: only the paper scalar 2-pass profile (no --vec3d, no --tm-fast1).
+        """
+        if not self.has_rescore3d:
+            return False
+        if self.rescore3d_flag == "--rescore3d-legacy":
+            return not self.vec3d and not self.tm_fast1
+        return True
+
+    def sva_for(self, g: "MmapGallery"):
+        """Return the SVA lookup matching this engine's 3D score for gallery ``g`` (or None)."""
+        if not self.sva_valid:
+            return None
+        return g.sva_legacy if self.rescore3d_flag == "--rescore3d-legacy" else g.sva
 
     def get_gallery(self, db_id: str | None) -> MmapGallery:
         key = db_id or self.default_db
@@ -1714,25 +1821,28 @@ class FastZeroPEngine:
         text, fname, acc = self.fetch_alphafold(normalize_structure_id(raw))
         return text, fname, "afdb", f"AF-{acc}", None
 
-    def _featurize_entry(self, ch: ChainInput, name: str) -> zio.Entry:
+    def _featurize_entry(self, ch: ChainInput, name: str, *, include_tier0: bool = True) -> zio.Entry:
         if len(ch.seq) > self.max_residues:
             raise ValueError(f"This chain has {len(ch.seq):,} residues; the limit is {self.max_residues:,}. Pick another chain or upload a single domain.")
         X = F.featurize(ch.bb, ch.seg)
-        v = pool.domain_vector(X, ch.seg)
+        v = pool.domain_vector(X, ch.seg) if include_tier0 else None
         return zio.Entry(name=name, ca=ch.bb[:, 1].astype(np.float32), seq=ch.seq, feat=X, seg=ch.seg, vec=v)
 
-    def _build_temp_db(self, td: Path, stem: str, entries: list[zio.Entry]) -> Path:
+    def _build_temp_db(self, td: Path, stem: str, entries: list[zio.Entry], *, include_tier0: bool = True) -> Path:
         raw_prefix = td / f"{stem}_raw"
         db_prefix = td / f"{stem}_db"
-        paths = zio.write_set(raw_prefix, entries, require_tier0=True)
+        paths = zio.write_set(raw_prefix, entries, require_tier0=include_tier0)
+        tier0_arg = str(paths["tier0"]) if include_tier0 else "none"
         cmd = [
             self.binary,
             "createdb",
             str(paths["coords"]),
             str(paths["feat"]),
-            str(paths["tier0"]),
+            tier0_arg,
             str(db_prefix),
         ]
+        if not include_tier0:
+            cmd.append("--no-tier0")
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
         if r.returncode != 0:
             raise RuntimeError(f"createdb failed: {r.stderr[-400:]}")
@@ -1775,8 +1885,12 @@ class FastZeroPEngine:
         """Return the exact wide-search cache key used for a local database query."""
         g = self.get_gallery(db_id)
         cap = max(1, min(int(top or DISPLAY_CAP), DISPLAY_CAP))
-        use_3d = (mode != "1d") and self.has_tmalign
-        return (g.id, self.query_sha256(qchain), use_3d, exclude or "", cap)
+        # Must match the scoring decision in search(); otherwise 1D and 3D results share a key.
+        return (g.id, self.query_sha256(qchain), self.use_3d(mode), exclude or "", cap)
+
+    def use_3d(self, mode: str) -> bool:
+        """True when a search in ``mode`` runs 3D rescoring on this engine."""
+        return (mode != "1d") and self.has_rescore3d
 
     def bind_public_id(
         self,
@@ -1897,7 +2011,7 @@ class FastZeroPEngine:
             raise ValueError(f"This chain has {len(qchain.seq):,} residues; the limit is {self.max_residues:,}. Pick another chain or upload a single domain.")
         conformal_operating_point(g.kind, alpha)   # validates alpha
         cap = max(1, min(int(top or DISPLAY_CAP), DISPLAY_CAP))
-        use_3d = (mode != "1d") and self.has_tmalign
+        use_3d = self.use_3d(mode)
         t_all = time.monotonic()
         key = self.search_cache_key(qchain, g.id, top, exclude, mode) if cache else None
         wide = self._search_cache.get(key) if key is not None else None
@@ -1962,6 +2076,8 @@ class FastZeroPEngine:
         t_all = time.monotonic()
         wide_op = conformal_operating_point(g.kind, ALPHA_WIDE)
         min_k = min(STAGE1_MIN_K, g.n_alignable)
+        if g.stage1_max_k:
+            min_k = min(min_k, g.stage1_max_k)
 
         if acquire_slot:
             self.slots.acquire()
@@ -2001,7 +2117,7 @@ class FastZeroPEngine:
                 if g.stage1_max_k > 0:
                     cmd += ["--stage1-max-k", str(g.stage1_max_k)]
                 if use_3d:
-                    cmd.append("--rescore3d")
+                    cmd.append(self.rescore3d_flag)
                     if self.vec3d:
                         cmd.append("--vec3d")
                     if self.tm_fast1:
@@ -2055,15 +2171,16 @@ class FastZeroPEngine:
             if acquire_slot:
                 self.slots.release()
 
-        # Simplified Venn-Abers calibrated probabilities (valid for the paper's scalar 2-pass 3D profile)
-        sva_ok = use_3d and (not self.vec3d) and (not self.tm_fast1) and g.sva is not None
+        # Use the calibration table for the active 3D score.
+        lut = self.sva_for(g) if use_3d else None
+        sva_ok = lut is not None
         probs: dict[str, tuple[float, float, float]] | None = None
         prob_bounds: dict[str, tuple[float, float, float, float, float, float]] | None = None
         if sva_ok:
             probs = {}
             prob_bounds = {}
             if ordered_rows:
-                pred = g.sva.predict([row["score"] for _, row in ordered_rows])
+                pred = lut.predict([row["score"] for _, row in ordered_rows])
                 has_bounds = all(k in pred for k in ("fam_p_low", "fam_p_high", "sfam_p_low", "sfam_p_high", "fold_p_low", "fold_p_high"))
                 for i, (sid, _) in enumerate(ordered_rows):
                     probs[sid] = (float(pred["fam_p"][i]), float(pred["sfam_p"][i]), float(pred["fold_p"][i]))
@@ -2164,7 +2281,7 @@ class FastZeroPEngine:
         if len(b.seq) > self.max_residues:
             raise ValueError(f"Structure B has {len(b.seq):,} residues; the limit is {self.max_residues:,}.")
         t_all = time.monotonic()
-        use_3d = (mode != "1d") and self.has_tmalign
+        use_3d = self.use_3d(mode)
 
         if acquire_slot:
             self.slots.acquire()
@@ -2196,7 +2313,7 @@ class FastZeroPEngine:
                     "--dump-top", "1",
                 ]
                 if use_3d:
-                    cmd.append("--rescore3d")
+                    cmd.append(self.rescore3d_flag)
                     if self.vec3d:
                         cmd.append("--vec3d")
                     if self.tm_fast1:

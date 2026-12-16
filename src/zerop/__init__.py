@@ -7,7 +7,7 @@ Quick start::
     X = featurize(b.bb, b.seg)        # (L, 55) per-residue descriptor
     v = domain_vector(X, b.seg)       # (512,) Stage-1 vector
 """
-__version__ = "0.1.0"
+__version__ = "2.0.0"
 
 from .calibrate import Stage2CRCLookup  # noqa: F401
 from .constants import (AA_WEIGHT, COS_SCALE, COS_SHIFT, CSLS, DIM, GAP_EXTEND, GAP_OPEN,  # noqa: F401

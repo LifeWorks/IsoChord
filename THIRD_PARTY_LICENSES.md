@@ -1,38 +1,66 @@
 # Third-Party Notices and License Inventory
 
-`zerop` itself is released under the MIT License (see `LICENSE`). It contains no GPL-licensed
-code. Bundled reference artifacts and some runtime dependencies carry third-party terms, listed
-below.
+`zerop` itself is released under the MIT License (see `LICENSE`). The default build contains no
+GPL-licensed code. Bundled reference artifacts, some runtime dependencies and one optional build
+mode carry third-party terms, listed below.
 
-## 1. 3D rescoring (`--rescore3d`)
+## 1. 3D rescoring (`--rescore3d`) and the optional legacy TM-align mode
 
-Every CPU and GPU build includes 3D rescoring (`score = (fwd - rev) * sqrt(lDDT * TM)`). No
-third-party source is compiled or linked for it, and no build option pulls in TM-align or
-Foldseek. Earlier pre-release builds had an optional `-DZEROP_WITH_TMALIGN=ON` mode that compiled
-Foldseek's TM-align (GPL-3.0); that mode and all code derived from it have been removed.
+Every CPU and GPU build includes the default 3D rescoring score
+`score = (fwd - rev) * sqrt(TM_ms * lrLDDT)` (`cpp/zerop_tm.h`, `cpp/zerop_tm_ms.h`). It is
+original MIT code; no third-party source is compiled or linked for it. Release binaries and the
+web app image are built with `-DZEROP_WITH_TMALIGN=OFF` (the CMake default).
+
+`--rescore3d-legacy` (the paper-v1 score, Foldseek TM-align x all-pair lDDT) is available only
+in an opt-in build with `-DZEROP_WITH_TMALIGN=ON -DFOLDSEEK_SRC_DIR=/path/to/foldseek`. CMake then
+compiles selected C++ source and header files from Foldseek
+(`https://github.com/steineggerlab/foldseek`, audited revision
+`d5b1d3d441aed533a5645699fe1aeb95251765a7`, PR #477):
+
+- `lib/tmalign/TMalign.cpp`, `lib/tmalign/TMalign.h`, `lib/tmalign/basic_fun.h`,
+  `lib/tmalign/Kabsch.h`, `lib/tmalign/affineneedlemanwunsch.cpp`,
+  `lib/tmalign/affineneedlemanwunsch.h`, `lib/tmalign/Coordinates.h`:
+  TM-align by Y. Zhang and J. Skolnick, modified by the Foldseek authors (see upstream
+  `lib/tmalign/LICENSE` permission notice and Foldseek's root GPL-3.0 `LICENSE.md`).
+- `lib/mmseqs/lib/simd/simd.h` and `lib/mmseqs/lib/simde/*`:
+  SIMD abstraction headers from MMseqs2 (`lib/mmseqs/LICENSE.md`, MIT License; redistributed
+  under Foldseek's root GPL-3.0 `LICENSE.md`) and SIMDe (`lib/mmseqs/lib/simde/simde/COPYING`,
+  MIT License).
+
+The same opt-in build also compiles zerop's own vectorized legacy TM-align search
+(`rotate_and_score_avx2`, `tmscore8_search_standard_avx2` and the legacy `MiniTMVec` path in
+`cpp/sw_fast_0p_mmap.cpp`) and the GPU legacy search (`tm_search_warp`, `tm_params_fast` and
+related device code in `cpp/sw_fast_0p_gpu.cu`). These follow the structure of TM-align's
+`TMscore8_search` (Y. Zhang and J. Skolnick, *Nucleic Acids Res.* 33:2302-2309 (2005); TM-align
+permission notice in Foldseek's `lib/tmalign/LICENSE`), so they are treated as TM-align-derived and
+are compiled only under `#ifdef ZEROP_WITH_TMALIGN`. Default CPU and GPU builds contain none of this
+code; their `--rescore3d-legacy` exits with an error and `--has-tmalign` prints `0`.
+
+None of the Foldseek files are checked into this repository, and all code that uses them or derives
+from TM-align is behind `#ifdef ZEROP_WITH_TMALIGN`. Any distributed binary or container image built with
+`-DZEROP_WITH_TMALIGN=ON` combines MIT code with Foldseek/TM-align GPL-3.0-covered code and must be
+distributed under GPL-3.0 terms, together with all upstream notices (`FOLDSEEK_LICENSE.md`,
+`TMALIGN_LICENSE`, `MMSEQS_LICENSE.md`, `SIMDE_COPYING`) and corresponding source access.
 
 ## 1b. Kernel source provenance (`cpp/`)
 
 The CPU kernels (`cpp/sw_fast_0p_mmap.cpp`, `cpp/sw_fast_0p.cpp`, `cpp/sw_gotoh_t548_aln.cpp`,
 `cpp/sw_gotoh_iter2.cpp`, `cpp/sw_gotoh_mm_aln.cpp`, `cpp/cplx_lddt_rescore.cpp`), the shared
-headers (`cpp/zerop_tm.h`, `cpp/zerop_tm_mit.h`) and the GPU kernel (`cpp/sw_fast_0p_gpu.cu`)
-were reviewed function by function against Foldseek, MMseqs2 and TM-align. The result is listed
-below.
+headers (`cpp/zerop_tm.h`, `cpp/zerop_tm_ms.h`, `cpp/zerop_feat55.h`, `cpp/zerop_diag_*.h`,
+`cpp/zerop_ca_d16.h`) and the GPU kernel (`cpp/sw_fast_0p_gpu.cu`, `cpp/zerop_feat55_cuda.cuh`)
+are listed below. Code outside `#ifdef ZEROP_WITH_TMALIGN` blocks is MIT; the default build
+(`-DZEROP_WITH_TMALIGN=OFF`) compiles only that code.
 
 **Independent implementations of published algorithms (MIT):**
 
-- TM-score of a fixed alignment, CPU (`cpp/zerop_tm_mit.h`, namespace `zptm`, used by every CPU
-  kernel for `--rescore3d` and `--vec3d`) and GPU (`cpp/sw_fast_0p_gpu.cu`, namespace `mtm`, one
-  warp per alignment). Written from the published method descriptions only:
-  - superposition: B. K. P. Horn, *J. Opt. Soc. Am. A* 4:629-642 (1987), unit-quaternion
-    closed form solved with cyclic 4x4 Jacobi rotations (always a proper rotation, det R = +1);
-  - score and search: Y. Zhang & J. Skolnick, *Proteins* 57:702-710 (2004) (TM-score, d0(L)) and
-    *Nucleic Acids Res.* 33:2302-2309 (2005) (fragment-seeded superposition search with
-    iterative distance-cutoff refinement, search-time d0 and the d8 cutoff).
-
-  Constants the papers leave open (start stride, refinement rounds, cutoff offsets, widening step,
-  normalization length) were set by black-box comparison of per-pair outputs, not by reading or
-  translating TM-align or Foldseek source.
+- `TM_ms`, the TM-score of a fixed alignment normalized by the shorter alignment span
+  (`cpp/zerop_tm_ms.h` and `cpp/zerop_tm.h` on CPU, shared seed-window schedule and d0 in
+  `cpp/sw_fast_0p_gpu.cu`): each seed window starts a weighted superposition (B. K. P. Horn,
+  *J. Opt. Soc. Am. A* 4:629-642 (1987), unit-quaternion closed form solved with cyclic 4x4 Jacobi
+  rotations, always a proper rotation), followed by TM-weighted IRLS refits with
+  `w = (1 + r^2/d0^2)^-2` and d0(L) from Y. Zhang & J. Skolnick, *Proteins* 57:702-710 (2004).
+  It contains no TM-align or Foldseek code.
+- `lrLDDT`: CA-only lDDT restricted to long-range query contacts (|i-j| >= 12, d < 15 A).
 - Gotoh affine-gap local Smith-Waterman (Gotoh, *J. Mol. Biol.* 1982): scalar `gotohAffineSW` and
   traceback in the `sw_gotoh_*` kernels.
 - Farrar striped SIMD Smith-Waterman (Farrar, *Bioinformatics* 2007): the AVX2/VNNI int8/int16
@@ -47,7 +75,8 @@ below.
 - Kabsch/Horn superposition for the `--dump-aln` RMSD/TM diagnostics (`kabschPathMetrics`,
   quaternion plus Jacobi eigen-solver) in the `sw_gotoh_*` kernels.
 - Stage-1 512D retrieval, the on-disk database format, and in `cpp/sw_fast_0p_gpu.cu` the CUDA
-  Stage-1, Stage-2 SW and Stage-3 lDDT/TM-score.
+  Stage-1, Stage-2 SW and Stage-3 lDDT/TM_ms (the GPU legacy TM-align search is excluded from
+  default builds; see section 1).
 
 **Adapted from MMseqs2 (MIT, compatible):**
 
@@ -91,8 +120,8 @@ Contains the standard BLOSUM62 amino-acid substitution matrix (Henikoff & Heniko
 
 The optional web UI loads `3Dmol.js` (`3dmol@2.4.2`, BSD-3-Clause) from jsDelivr CDN at runtime.
 
-The web UI (`webapp/static/index.html`) also loads the Inter and JetBrains Mono typefaces from Google
-Fonts (`fonts.googleapis.com` / `fonts.gstatic.com`) at runtime. Both fonts are licensed under the
+The web UI (`webapp/static/index.html`) also loads the Inter, JetBrains Mono and Source Serif 4 typefaces from Google
+Fonts (`fonts.googleapis.com` / `fonts.gstatic.com`) at runtime. The fonts are licensed under the
 SIL Open Font License 1.1. Browsers that load the page send requests to Google's font servers.
 No font files are bundled in this repository.
 
@@ -102,4 +131,4 @@ No font files are bundled in this repository.
 Foldseek executable with `lolalign` (GPL-3.0) strictly as a separate process.
 Users may also select `0p-lib` and supply their own separately built shared
 library, which zerop loads at runtime. The zerop distribution excludes Foldseek
-and LoL-align source, and its build links neither implementation.
+and LoL-align source. The default MIT build uses neither implementation.

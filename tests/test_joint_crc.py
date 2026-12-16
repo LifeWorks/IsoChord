@@ -200,3 +200,25 @@ def test_joint_validates_elig3d_and_reports_permanent_misses():
     perm_miss = calibrate_joint_cascade(s, s, [[1, 0], [1, 1]], pos, path, alpha=0.5)
     assert perm_miss["base_calibration_fnr"] == pytest.approx(0.25)
     assert perm_miss["has_permanent_misses"]
+
+
+@pytest.mark.parametrize("normalized", [False, True])
+def test_diag_stage1_split_c1_and_joint_calibration(normalized):
+    from zerop.calibrate import clipped_mask, fnr_crc_threshold, per_query_znorm
+
+    raw = np.tile([53.0, 3.0, -8.0, -39.0], (24, 1)) + np.arange(24)[:, None] * 0.25
+    s1 = per_query_znorm(raw) if normalized else raw
+    s2 = np.tile([12.0, 2.0, 7.0, 1.0], (24, 1))
+    elig = np.ones_like(s2, dtype=bool)
+    positives = [[0]] * len(s1)
+    dev, cal, test = slice(0, 8), slice(8, 16), slice(16, 24)
+    path = fit_joint_staircase(s1[dev], s2[dev], elig[dev], positives[dev], n_grid1=8, n_grid2=8)["path"]
+    c1 = fnr_crc_threshold(s1[cal], positives[cal], alpha=0.2, k_min=0, k_max=4)
+    assert c1["certified"] and c1["lambda_"] > 1
+    selected = clipped_mask(s1[test], rank_index(s1[test]), c1["lambda_"], 0, 4)
+    assert selected[:, 0].all() and not selected[:, 1:].any()
+    fit = calibrate_joint_cascade(s1[cal], s2[cal], elig[cal], positives[cal], path, alpha=0.2)
+    assert fit["certified"] and fit["lambda1"] > 1
+    replay = evaluate_joint_cascade_losses(s1[test], s2[test], elig[test], positives[test],
+                                           fit["lambda1"], fit["lambda2"])
+    assert replay["L_total"] == 0 and replay["mean_3d_pass"] == 1

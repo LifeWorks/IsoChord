@@ -24,7 +24,7 @@ from typing import Callable, Iterable, Iterator, Sequence, Union
 import numpy as np
 
 from . import constants as K
-from .calibrate import CRC_TABLES, SVALookup, Stage2CRCLookup, default_cal_table, normalize_crc_level
+from .calibrate import SVALookup, Stage2CRCLookup, default_cal_table, normalize_crc_level, sva_table_name
 from .io import Entry, load_set
 from .search import Hit, collect_structures, featurize_files
 from .structure import STRUCT_SUFFIXES, THREE_TO_ONE, is_cif_path, is_gzip_path, structure_stem
@@ -264,7 +264,7 @@ class MmapDbReader:
         if len(self._ca) < _D16_HEADER.size:
             raise ValueError(f"Truncated 0PCAD16 header in {path}")
         _, version, n_doms, total_res, scale, n_jumps, flags, _, crc, _ = _D16_HEADER.unpack_from(self._ca)
-        if (version != 1 or n_doms != self._n_doms or total_res != self._total_res
+        if (version not in (1, 2) or n_doms != self._n_doms or total_res != self._total_res
                 or not math.isfinite(scale) or scale <= 0):
             raise ValueError(f"Invalid 0PCAD16 header in {path}")
         if flags & 1:
@@ -276,7 +276,10 @@ class MmapDbReader:
         self._scale = scale
         self._deltas_start = _D16_HEADER.size + n_doms * 12
         jumps_start = (self._deltas_start + total_res * 6 + 7) & ~7
-        if len(self._ca) < jumps_start + n_jumps * _D16_JUMP_DTYPE.itemsize:
+        end = jumps_start + n_jumps * _D16_JUMP_DTYPE.itemsize
+        if version == 2:
+            end += (total_res + 7) // 8
+        if len(self._ca) < end:
             raise ValueError(f"Truncated 0PCAD16 file {path}")
         self._jumps = np.frombuffer(self._ca, dtype=_D16_JUMP_DTYPE, count=n_jumps, offset=jumps_start)
         # Release the NumPy view before closing its mapping.
@@ -420,7 +423,7 @@ class _ShortlistRule:
 
 
 def _shortlist_rule(*, top, fnr, min_prob, min_score, level, cal_table, min_k, max_k,
-                    aa_weight=None) -> _ShortlistRule:
+                    aa_weight=None, score_mode="mit") -> _ShortlistRule:
     if sum(value is not None for value in (top, fnr, min_prob, min_score)) > 1:
         raise ValueError("top, fnr, min_prob, and min_score are mutually exclusive")
     if min_k < 0 or max_k < 0 or (max_k > 0 and min_k > max_k):
@@ -436,14 +439,16 @@ def _shortlist_rule(*, top, fnr, min_prob, min_score, level, cal_table, min_k, m
         if not math.isfinite(min_score):
             raise ValueError("LoL-align min_score must be finite")
         return _ShortlistRule(cutoff=min_score, **bounds)
-    table = default_cal_table(aa_weight) if cal_table is None else cal_table
+    table = default_cal_table(aa_weight, mode=score_mode) if cal_table is None else cal_table
     if fnr is not None:
-        crc = Stage2CRCLookup(table).threshold(fnr, "sfam_excl" if level is None else level)
+        crc = Stage2CRCLookup(table, mode=score_mode).threshold(fnr, "sfam_excl" if level is None else level)
         return _ShortlistRule(cutoff=crc["threshold"], table=table, level=crc["level"], crc=crc, **bounds)
     if not math.isfinite(min_prob) or not 0.0 < min_prob <= 1.0:
         raise ValueError("LoL-align min_prob must be finite and in (0, 1]")
-    if table not in CRC_TABLES:
-        raise ValueError(f"Unknown calibration table {table!r}. Choose from {', '.join(CRC_TABLES)}.")
+    try:
+        table = sva_table_name(table, score_mode)
+    except KeyError as exc:
+        raise ValueError(str(exc)) from exc
     raw_level = "fold" if level is None else level
     resolved_level = "family" if raw_level.strip().lower() == "family" else normalize_crc_level(raw_level)
     return _ShortlistRule(cutoff=min_prob, table=table, level=resolved_level,
@@ -489,11 +494,11 @@ def select_lolalign_shortlist(
     hits: Iterable[Hit], *, top: int | None = None, fnr: float | None = None,
     min_prob: float | None = None, min_score: float | None = None, level: str | None = None,
     cal_table: str | None = None, min_k: int = 0, max_k: int = 0, force_cal: bool = False,
-    aa_weight: float | None = None,
+    aa_weight: float | None = None, score_mode: str = "mit",
 ) -> list[Hit]:
     """Select unique hits per query from ranked 0p hits without running a backend."""
     rule = _shortlist_rule(top=top, fnr=fnr, min_prob=min_prob, min_score=min_score, level=level,
-                           cal_table=cal_table, min_k=min_k, max_k=max_k, aa_weight=aa_weight)
+                           cal_table=cal_table, min_k=min_k, max_k=max_k, aa_weight=aa_weight, score_mode=score_mode)
     return _apply_shortlist(hits, rule, force_cal)[0]
 
 
@@ -1013,6 +1018,7 @@ def lolalign_hits(
     min_k: int = 0,
     max_k: int = 0,
     force_cal: bool = False,
+    score_mode: str = "mit",
     multidomain: int = 1,
     candidate_seeds: int = 10,
     refine_seeds: int = 3,
@@ -1033,7 +1039,8 @@ def lolalign_hits(
     change that count (0 means all), or choose a Stage-2 cutoff with ``fnr``
     (conformal FNR), ``min_prob`` (inclusive SVA probability), or ``min_score``.
     Cutoff modes support a per-query floor ``min_k`` and cap ``max_k`` (0 means
-    uncapped). FNR and SVA expect 3D-rescored hits unless ``force_cal`` is set.
+    uncapped). FNR requires legacy scores and ``score_mode="legacy"``.
+    FNR and SVA expect 3D-rescored hit columns unless ``force_cal`` is set.
     Results are ranked by decreasing LoL score, then decreasing 0p score, in query input order.
     Pass a path, "-" or "/dev/stdout" as ``out`` to also write a TSV.
     """
@@ -1042,7 +1049,7 @@ def lolalign_hits(
     if threads is not None and threads <= 0:
         raise ValueError("LoL-align requires threads > 0")
     rule = _shortlist_rule(top=top, fnr=fnr, min_prob=min_prob, min_score=min_score, level=level,
-                           cal_table=cal_table, min_k=min_k, max_k=max_k, aa_weight=aa_weight)
+                           cal_table=cal_table, min_k=min_k, max_k=max_k, aa_weight=aa_weight, score_mode=score_mode)
     hit_rows = _read_hits(hits) if isinstance(hits, (str, os.PathLike)) else hits
     shortlist, available, clipped = _apply_shortlist(hit_rows, rule, force_cal)
     threads = threads or os.cpu_count() or 1

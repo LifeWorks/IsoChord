@@ -163,8 +163,14 @@ async function api(path, body, { retries = 1, onRetry = null, signal = null } = 
   }
 }
 
-// Probabilities need TM-align 3D rescoring; the server reports whether it is available.
-const scoreMode = () => (state.info && state.info.has_tmalign === false ? '1d' : '3d');
+// Probabilities need 3D rescoring. Current servers report has_rescore3d (true on default MIT
+// builds); older servers only report has_tmalign, so fall back to it when has_rescore3d is absent.
+const scoreModeFor = (info) => {
+  if (!info) return '3d';
+  if (info.has_rescore3d !== undefined) return info.has_rescore3d === false ? '1d' : '3d';
+  return info.has_tmalign === false ? '1d' : '3d';
+};
+const scoreMode = () => scoreModeFor(state.info);
 
 function activeDb() {
   return ($('#db-select') && $('#db-select').value) || (state.info && state.info.default_db) || 'scope40';

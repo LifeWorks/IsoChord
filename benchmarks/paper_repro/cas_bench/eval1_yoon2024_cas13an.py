@@ -719,9 +719,9 @@ def run_eval1(threads=16):
     print(f"[Eval 1] Stock Foldseek (fspref_einf & exhaustive) vs 11,202 SCOPe40 + Cas done in {timings['Stock_Foldseek_vs_11217_all_modes']:.2f}s", flush=True)
 
     # SVA Calibrated Probability Lookup Tables
-    lut_sw14 = SVALookup("scope_aa14")
-    lut_sw00 = SVALookup("scope_aa00")
-    lut_cath_sw14 = SVALookup("cath_aa14")
+    lut_sw14 = SVALookup("scope_aa14_legacy")
+    lut_sw00 = SVALookup("scope_aa00_legacy")
+    lut_cath_sw14 = SVALookup("cath_aa14_legacy")
     lut_lol14 = LegacySVALookup("scope_q1000", "0p_vc_clean55_lol_md1_aa14")
     lut_cath_lol14 = LegacySVALookup("cath", "0p_vc_clean55_lol_md1_aa14")
 

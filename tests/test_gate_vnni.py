@@ -58,8 +58,8 @@ def test_self_test_and_vnni_probe():
 def test_isa_avx2_vnni256_bit_parity(tmp_path, mini_db, rescore):
     if not kernels.has_vnni256():
         pytest.skip("host/build without VNNI-256")
-    if rescore and not kernels.has_tmalign():
-        pytest.skip("MIT build without TM-align")
+    if rescore and not kernels.has_rescore3d():
+        pytest.skip("kernel without --rescore3d")
     outs = []
     for isa in ("avx2", "vnni256"):
         out = tmp_path / f"{isa}_{rescore}.tsv"
@@ -83,8 +83,8 @@ def test_isa_auto_resolves_concrete_isa_in_timing_json(tmp_path, mini_db):
 @needs_mmap
 @pytest.mark.parametrize("rescore", [False, True])
 def test_dump_pre3d_format_and_order(tmp_path, mini_db, rescore):
-    if rescore and not kernels.has_tmalign():
-        pytest.skip("MIT build without TM-align")
+    if rescore and not kernels.has_rescore3d():
+        pytest.skip("kernel without --rescore3d")
     out = tmp_path / "hits.tsv"
     pre = tmp_path / "pre.tsv"
     args = ["--rev", "--no-exclude-self", "--dump-pre3d", pre] + (["--rescore3d"] if rescore else [])
@@ -121,8 +121,8 @@ def test_dump_pre3d_format_and_order(tmp_path, mini_db, rescore):
     ["--rev", "--dump-pre3d", "x", "--gate-enable", "--gate-thresh", "1"],
 ])
 def test_invalid_gate_isa_combinations_exit_nonzero(tmp_path, mini_db, args):
-    if "--rescore3d" in args and not kernels.has_tmalign():
-        pytest.skip("MIT build without TM-align")
+    if "--rescore3d" in args and not kernels.has_rescore3d():
+        pytest.skip("kernel without --rescore3d")
     # Replace the relative pre3d path with a writable absolute one.
     args = [str(tmp_path / "pre.tsv") if x == "x" else x for x in args]
     r = _run_search(mini_db, mini_db, tmp_path / "o.tsv", *args, check=False)
@@ -134,8 +134,8 @@ def test_invalid_gate_isa_combinations_exit_nonzero(tmp_path, mini_db, args):
 @pytest.mark.parametrize("comp_bias", [False, True])
 @pytest.mark.parametrize("prec", ["int8", "fp32"])
 def test_gate_skip_rev_early_bit_parity(tmp_path, mini_db, mode, comp_bias, prec):
-    if not kernels.has_tmalign():
-        pytest.skip("MIT build without TM-align")
+    if not kernels.has_rescore3d():
+        pytest.skip("kernel without --rescore3d")
     isas = ["avx2"] + (["vnni256"] if kernels.has_vnni256() else [])
     for isa in isas:
         # Choose a threshold that produces both accepted (self-hits) and rejected (non-self) hits.
@@ -183,8 +183,8 @@ def test_gate_skip_rev_early_bit_parity(tmp_path, mini_db, mode, comp_bias, prec
 @needs_mmap
 @pytest.mark.parametrize("mode", ["raw", "sqrt_lq", "sqrt_minl", "ka_log"])
 def test_gate_negative_threshold_all_modes(tmp_path, mini_db, mode):
-    if not kernels.has_tmalign():
-        pytest.skip("MIT build without TM-align")
+    if not kernels.has_rescore3d():
+        pytest.skip("kernel without --rescore3d")
     outs = []
     for skip in (False, True):
         out = tmp_path / f"neg_{mode}_{skip}.tsv"
@@ -198,8 +198,8 @@ def test_gate_negative_threshold_all_modes(tmp_path, mini_db, mode):
 @needs_mmap
 def test_gate_high_threshold_rejected_exact_tail_and_dump_aln(tmp_path, mini_db):
     import json
-    if not kernels.has_tmalign():
-        pytest.skip("MIT build without TM-align")
+    if not kernels.has_rescore3d():
+        pytest.skip("kernel without --rescore3d")
     pre = tmp_path / "pre_tail.tsv"
     _run_search(mini_db, mini_db, tmp_path / "b_tail.tsv", "--rev", "--no-exclude-self", "--dump-pre3d", pre)
     fwd_map = {(c[0], c[1]): float(c[4]) for c in (ln.split("\t") for ln in pre.read_text().splitlines())}
@@ -227,8 +227,8 @@ def test_gate_high_threshold_rejected_exact_tail_and_dump_aln(tmp_path, mini_db)
 @needs_mmap
 @pytest.mark.parametrize("comp_bias", [False, True])
 def test_gate_skip_parity_single_query_path(tmp_path, mini_db, comp_bias):
-    if not kernels.has_tmalign():
-        pytest.skip("MIT build without TM-align")
+    if not kernels.has_rescore3d():
+        pytest.skip("kernel without --rescore3d")
     qlist = tmp_path / "one.txt"
     qlist.write_text(PDBS[0].stem + "\n")
     outs = []
@@ -248,8 +248,8 @@ def test_gate_skip_parity_single_query_path(tmp_path, mini_db, comp_bias):
 @needs_mmap
 @pytest.mark.parametrize("mode", ["raw", "sqrt_lq", "sqrt_minl", "ka_log"])
 def test_calibrate_roundtrip_pre3d_all_eligible_rows(tmp_path, mini_db, mode):
-    if not kernels.has_tmalign():
-        pytest.skip("MIT build without TM-align")
+    if not kernels.has_rescore3d():
+        pytest.skip("kernel without --rescore3d")
     pre = tmp_path / "pre_rt.tsv"
     _run_search(mini_db, mini_db, tmp_path / "base_rt.tsv", "--rev", "--no-exclude-self", "--dump-pre3d", pre)
     rows = [ln.split("\t") for ln in pre.read_text().splitlines() if ln.strip()]
@@ -275,8 +275,8 @@ def test_gate_fp32_fallback_on_rev_saturation_skip_parity(tmp_path, single_query
     import numpy as np
     from zerop.io import Entry
 
-    if not kernels.has_tmalign():
-        pytest.skip("MIT build without TM-align")
+    if not kernels.has_rescore3d():
+        pytest.skip("kernel without --rescore3d")
     rng = np.random.default_rng(20261202)
     # Construct a pair where int16 forward scores just below SW_SAT_LIM (32750) while reverse
     # jumps from < fwd_i16 past SW_SAT_LIM in one step with the default shift of -20.

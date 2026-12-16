@@ -16,11 +16,257 @@ import csv
 import json
 import math
 import sys
+from collections import defaultdict
 from importlib import resources
 
 import numpy as np
 
 from . import constants as K
+
+
+SCOP_POSITIVE_LEVELS = ("fold_excl", "sfam_excl", "fam", "fold_incl", "sfam_incl")
+
+
+def build_scop_positives(labels, level="fold_excl"):
+    """Return positive column indices per domain and its fold ID.
+
+    Supply a full SCOP(e) classification such as ``a.1.2.3`` for each domain
+    in matrix order. Its first two, three and four fields identify the fold,
+    superfamily and family. Exclusive levels exclude the next finer group.
+    Every level excludes the query itself. Fold IDs are the CRC cluster IDs
+    for all five levels, including family and superfamily calibration.
+    """
+    if level not in SCOP_POSITIVE_LEVELS:
+        raise ValueError(f"positive level must be one of {', '.join(SCOP_POSITIVE_LEVELS)}")
+    parts = [label.split(".") for label in labels]
+    if any(len(label) != 4 or not all(label) for label in parts):
+        raise ValueError("each SCOP label must be a four-field classification (e.g. a.1.2.3)")
+    fold, sfam, fam = (
+        np.array([".".join(label[:depth]) for label in parts], dtype=str)
+        for depth in (2, 3, 4)
+    )
+    group, excluded = {
+        "fold_excl": (fold, sfam),
+        "sfam_excl": (sfam, fam),
+        "fam": (fam, None),
+        "fold_incl": (fold, None),
+        "sfam_incl": (sfam, None),
+    }[level]
+    members = defaultdict(list)
+    for i, label in enumerate(group):
+        members[label].append(i)
+    members = {label: np.asarray(ids, dtype=np.intp) for label, ids in members.items()}
+    positives = []
+    for i, label in enumerate(group):
+        ids = members[label]
+        keep = ids != i if excluded is None else excluded[ids] != excluded[i]
+        positives.append(ids[keep])
+    return positives, fold
+
+
+def per_query_znorm(scores, *, self_tids=None, alignable=None):
+    """Return GPU-style Stage-1 z-scores, using FP64 population moments.
+
+    Square all-vs-all inputs default to diagonal self IDs. Pass one target
+    column per query in ``self_tids`` (use -1 when absent) for other ID layouts.
+    Rectangular inputs default to no self matches. Finite, alignable non-self
+    entries determine the moments. The same transform applies to a finite self
+    score so admission can independently include it. If no eligible target
+    contributes, finite alignable scores become zero.
+    """
+    scores = np.asarray(scores)
+    if scores.ndim != 2:
+        raise ValueError("scores must be a 2-D matrix")
+    nq, nt = scores.shape
+    if self_tids is None:
+        self_tids = np.arange(nq) if nq == nt else np.full(nq, -1)
+    self_tids = np.asarray(self_tids)
+    if (self_tids.shape != (nq,) or self_tids.dtype.kind not in "iu"
+            or np.any((self_tids < -1) | (self_tids >= nt))):
+        raise ValueError("self_tids must contain one target column or -1 per query")
+    if alignable is None:
+        alignable = np.ones(nt, dtype=bool)
+    alignable = np.asarray(alignable, dtype=bool)
+    if alignable.shape != (nt,):
+        raise ValueError("alignable must contain one flag per target")
+
+    out = scores.astype(np.float64, copy=True)
+    for row, self_tid in zip(out, self_tids):
+        valid = np.isfinite(row) & alignable
+        eligible = valid.copy()
+        if self_tid >= 0:
+            eligible[self_tid] = False
+        sample = row[eligible]
+        if sample.size:
+            mu = sample.mean()
+            sd = max(1e-6, sample.std())
+            row[valid] = (row[valid] - mu) / sd
+        else:
+            row[valid] = 0.0
+    return out
+
+
+CQR_STAGE1_FEATURES = (
+    "score_1d", "score_1d/sqrt(min_len)", "score_1d/min_len", "min_len/max_len",
+    "log(min_len)", "log(max_len)", "s1", "log1p(s1_rank)",
+)
+_CQR_FULL_BOUND = np.finfo(np.float64).max
+
+#: Shipped cross-database Mondrian CQR models for ``--bnb-cqr`` (alpha = 0.05), fit on the MIT
+#: ``--rescore3d`` score ``sw * sqrt(TM_ms * lrLDDT)`` (aa14, ca_reflect, 55*cos - 20, Stage-1
+#: top-1000). ``scope_a005`` is fit on SCOPe40 (use it on other galleries, e.g. CATH S40);
+#: ``cath_a005`` is fit on CATH S40 (use it on e.g. SCOPe40). Checks: tests/test_cqr_tmms.py.
+CQR_MODELS = {
+    "scope_a005": "cqr_mondrian_scope_tmms_a005_20261211_97f7ee5f.json",
+    "cath_a005": "cqr_mondrian_cath_tmms_a005_20261211_97f7ee5f.json",
+}
+
+
+def cqr_model_path(name: str = "cath_a005") -> str:
+    """Filesystem path of a shipped ``--bnb-cqr`` model JSON (a ``CQR_MODELS`` key)."""
+    if name not in CQR_MODELS:
+        raise KeyError(f"unknown CQR model {name!r}; choose from {sorted(CQR_MODELS)}")
+    return str(resources.files("zerop.data").joinpath("cqr", CQR_MODELS[name]))
+
+
+def cqr_stage1_features(s1, s2, query_lengths, target_lengths, s1_rank):
+    """Build the native Mondrian feature order from scores and zero-based ranks.
+
+    Lengths and ranks must broadcast to the shape of the paired scores.
+    Stage-1 scores retain their original units.
+    """
+    s1, s2, lq, lt, rank = np.broadcast_arrays(
+        *[np.asarray(x, dtype=np.float64) for x in (s1, s2, query_lengths, target_lengths, s1_rank)]
+    )
+    lo, hi = np.minimum(lq, lt), np.maximum(lq, lt)
+    if (not np.all(np.isfinite(lo) & np.isfinite(hi) & (lo > 0))
+            or not np.all(np.isfinite(rank) & (rank >= 0) & (rank == np.floor(rank)))):
+        raise ValueError("CQR requires positive finite lengths and nonnegative integer ranks")
+    return np.stack((s2, s2 / np.sqrt(lo), s2 / lo, lo / hi, np.log(lo), np.log(hi),
+                     s1, np.log1p(rank)), axis=-1)
+
+
+def _cqr_predict(features, model):
+    z = (features - model["center"]) / model["scale"]
+    return model["bias"] + z @ model["w1"] + (z * z) @ model["w2"]
+
+
+def fit_cqr_from_stage1(s1, s2, s3, *, query_lengths, target_lengths, s1_rank,
+                        dev, cal, eligible=None, alpha=0.05, min_len_bin_edges=(50, 100)):
+    """Fit a one-sided Mondrian CQR model for Stage-3 scores using Stage-1 and SW.
+
+    All pair inputs broadcast to the score shape. ``dev`` and ``cal`` are
+    disjoint integer row-index sequences (or boolean row masks). A matrix row
+    is one query, and a 1-D input treats each pair as one row. Use
+    ``eligible`` to select pairs with an observed Stage-3 score. Fitting uses
+    a quadratic upper quantile of s3 / s2 on development rows and calibrates
+    residual order statistics on the calibration rows in each length bin.
+    The output uses the ``--bnb-cqr`` JSON schema. Fitting requires SciPy.
+    """
+    if not 0 < alpha < 1:
+        raise ValueError("CQR alpha must be in (0, 1)")
+    edges = np.asarray(min_len_bin_edges, dtype=np.float64)
+    if (edges.ndim != 1 or not np.all(np.isfinite(edges) & (edges > 0))
+            or not np.all(edges[1:] > edges[:-1])):
+        raise ValueError("CQR length-bin edges must be positive, finite and strictly increasing")
+    s1, s2, s3 = map(np.asarray, (s1, s2, s3))
+    if s1.ndim not in (1, 2) or s2.shape != s1.shape or s3.shape != s1.shape:
+        raise ValueError("CQR stage scores must be matching 1-D or 2-D arrays")
+    n = len(s1)
+
+    def split_rows(rows):
+        rows = np.asarray(rows)
+        if rows.dtype == np.bool_ and rows.shape == (n,):
+            return np.flatnonzero(rows)
+        if rows.ndim != 1 or rows.dtype.kind not in "iu" or np.any((rows < 0) | (rows >= n)):
+            raise ValueError("CQR split must specify valid row indices")
+        if len(np.unique(rows)) != len(rows):
+            raise ValueError("CQR split contains duplicate rows")
+        return rows
+
+    dev, cal = split_rows(dev), split_rows(cal)
+    if np.intersect1d(dev, cal).size:
+        raise ValueError("CQR development and calibration rows must be disjoint")
+    use = np.isfinite(s1) & np.isfinite(s2) & np.isfinite(s3) & (s2 > 0)
+    if eligible is not None:
+        use &= np.broadcast_to(np.asarray(eligible, dtype=bool), s1.shape)
+    lq, lt, rank = [np.broadcast_to(x, s1.shape) for x in (query_lengths, target_lengths, s1_rank)]
+
+    def select(rows):
+        where = use[rows]
+        one = s2[rows][where]
+        y = s3[rows][where].astype(np.float64) / one
+        if not len(y):
+            raise ValueError("each CQR split needs eligible pairs with positive SW scores")
+        if np.any((y < 0) | (y > 1 + 1e-6)):
+            raise ValueError("CQR Stage-3 scores must be in [0, Stage-2 score] for the multiplier model")
+        q_len, t_len = lq[rows][where], lt[rows][where]
+        x = cqr_stage1_features(s1[rows][where], one, q_len, t_len, rank[rows][where])
+        return x, np.minimum(y, 1), np.minimum(q_len, t_len)
+
+    x_dev, y_dev, _ = select(dev)
+    x_cal, y_cal, lengths_cal = select(cal)
+    center = x_dev.mean(axis=0)
+    scale = np.maximum(x_dev.std(axis=0), 1e-12)
+    z = (x_dev - center) / scale
+    design = np.column_stack((np.ones(len(z)), z, z * z))
+
+    # Regularized, smoothed pinball loss for the additive quadratic quantile.
+    try:
+        from scipy.optimize import minimize
+    except ImportError as exc:
+        raise ImportError("fit_cqr_from_stage1 requires scipy") from exc
+
+    penalty = np.diag([0.0] + [1e-5] * (design.shape[1] - 1))
+    eig, basis = np.linalg.eigh(design.T @ design / len(design) + penalty)
+    whiten = (basis / np.sqrt(eig)) @ basis.T
+    fit_design = design @ whiten
+    fit_penalty = whiten.T @ penalty @ whiten
+
+    def objective(coef):
+        residual = y_dev - fit_design @ coef
+        distance = np.hypot(residual, 0.002)
+        side = 0.5 - alpha
+        gradient = fit_design.T @ (-0.5 * residual / distance - side) / len(residual)
+        regularization = fit_penalty @ coef
+        return (np.mean(0.5 * distance + side * residual) + 0.5 * (coef @ regularization),
+                gradient + regularization)
+
+    start = np.zeros(design.shape[1])
+    start[0] = np.quantile(y_dev, 1 - alpha)
+    fit = minimize(objective, np.linalg.solve(whiten, start), jac=True, method="L-BFGS-B",
+                   options={"maxiter": 350, "ftol": 1e-11, "gtol": 2e-7})
+    if not fit.success or not np.all(np.isfinite(fit.x)):
+        raise RuntimeError(f"CQR fit failed: {fit.message}")
+    coef = whiten @ fit.x
+    model = dict(schema="zerop_cqr_quad_mondrian_v1", alpha=float(alpha),
+                 features=list(CQR_STAGE1_FEATURES), center=center.tolist(), scale=scale.tolist(),
+                 bias=float(coef[0]), w1=coef[1:9].tolist(), w2=coef[9:].tolist(),
+                 min_len_bin_edges=edges.tolist())
+    residuals = y_cal - _cqr_predict(x_cal, model)
+    bins = np.searchsorted(edges, lengths_cal, side="left")
+    eta = []
+    for b in range(len(edges) + 1):
+        values = residuals[bins == b]
+        k = math.ceil((len(values) + 1) * (1 - alpha))
+        # A bin without the required order statistic falls back to the full
+        # [0, s2] bound. The finite sentinel is compatible with the JSON schema.
+        eta.append(float(np.partition(values, k - 1)[k - 1]) if k <= len(values) else float(_CQR_FULL_BOUND))
+    model["bin_eta"] = eta
+    return model
+
+
+def evaluate_cqr_from_stage1(model, s1, s2, *, query_lengths, target_lengths, s1_rank):
+    """Evaluate calibrated 3D score upper bounds with the model's original Stage-1 units."""
+    if (model["schema"] != "zerop_cqr_quad_mondrian_v1"
+            or tuple(model["features"]) != CQR_STAGE1_FEATURES):
+        raise ValueError("invalid Mondrian CQR model schema or feature order")
+    features = cqr_stage1_features(s1, s2, query_lengths, target_lengths, s1_rank)
+    lengths = np.minimum(query_lengths, target_lengths)
+    bins = np.searchsorted(model["min_len_bin_edges"], lengths, side="left")
+    eta = np.asarray(model["bin_eta"])[bins]
+    upper = _cqr_predict(features, model) + np.where(eta == _CQR_FULL_BOUND, 0.0, eta)
+    return np.maximum(s2, 0) * np.where(eta == _CQR_FULL_BOUND, 1.0, np.clip(upper, 0, 1))
 
 
 # ---------------------------------------------------------------------------
@@ -42,18 +288,74 @@ def clipped_mask(S, ranks, lam, k_min: int = 32, k_max: int = 4096):
     return fin & (((S >= lam) & (ranks <= k_max)) | (ranks <= k_min))
 
 
-def _aggregate_clusters(losses, eligible_rows, cluster_ids):
-    if cluster_ids is None:
-        return losses, len(eligible_rows)
-    groups: dict = {}
-    for i, r in enumerate(eligible_rows):
-        groups.setdefault(cluster_ids[r], []).append(i)
-    agg = np.vstack([losses[groups[k]].mean(axis=0) for k in sorted(groups)])
-    return agg, len(groups)
+def _fnr_crc_cutoffs(pos_scores, always, npos, alpha_values, clusters, n_quantiles):
+    """Search a monotone CRC grid using only the per-query positive scores."""
+    npos = np.asarray(npos, dtype=np.float64)
+    if not len(npos):
+        raise ValueError("no calibration query has a positive")
+    finite = np.concatenate(pos_scores)
+    if n_quantiles is None:
+        grid = np.r_[-np.inf, np.unique(finite), np.inf]
+    else:
+        if n_quantiles < 2:
+            raise ValueError("n_quantiles must be at least 2")
+        if finite.size:
+            quantiles = np.quantile(finite, np.linspace(0, 1, n_quantiles))
+            grid = np.unique(quantiles.astype(np.result_type(finite.dtype, np.float32)))
+        else:
+            grid = np.array([-np.inf])
+    if clusters is None:
+        unit_index, sizes = np.arange(len(npos)), np.ones(len(npos), dtype=np.intp)
+    else:
+        unit_ids = {label: i for i, label in enumerate(sorted(set(clusters)))}
+        unit_index = np.array([unit_ids[label] for label in clusters], dtype=np.intp)
+        sizes = np.bincount(unit_index)
+    n_units = len(sizes)
+    cache = {}
+
+    def risk(cutoff):
+        if cutoff not in cache:
+            counts = np.fromiter((row.searchsorted(cutoff, side="left") for row in pos_scores),
+                                 dtype=np.intp, count=len(npos))
+            losses = (always + counts) / npos
+            unit_losses = np.bincount(unit_index, weights=losses, minlength=n_units) / sizes
+            cache[cutoff] = (unit_losses.mean(), (1.0 + unit_losses.sum()) / (n_units + 1))
+        return cache[cutoff]
+
+    results = []
+    for alpha in alpha_values:
+        lo, hi = 0, len(grid)
+        while lo < hi:
+            i = (lo + hi) // 2
+            if risk(grid[i])[1] <= alpha:
+                lo = i + 1
+            else:
+                hi = i
+        cutoff = grid[lo - 1] if lo else -np.inf
+        fnr, upper = risk(cutoff)
+        results.append(dict(alpha=float(alpha), lambda_=float(cutoff), n_units=n_units,
+                            calibration_fnr=float(fnr), crc_upper=float(upper), certified=bool(lo)))
+    return results
+
+
+def fnr_crc_from_positive_scores(positive_scores, alphas, *, cluster_ids=None, n_quantiles=None):
+    """Calibrate an unclipped cutoff for each alpha from ragged positive scores.
+
+    Empty rows are ineligible. Nonfinite positive scores are permanent misses.
+    By default use all finite breakpoints. Supply ``n_quantiles=2001`` for the
+    SCOPe40 report's calibration-positive quantile grid.
+    """
+    eligible = [(i, np.asarray(scores)) for i, scores in enumerate(positive_scores) if len(scores)]
+    rows = [scores for _, scores in eligible]
+    finite = [np.sort(row[np.isfinite(row)]) for row in rows]
+    npos = np.array([len(row) for row in rows])
+    always = npos - [len(row) for row in finite]
+    clusters = None if cluster_ids is None else [cluster_ids[i] for i, _ in eligible]
+    return _fnr_crc_cutoffs(finite, always, npos, alphas, clusters, n_quantiles)
 
 
 def fnr_crc_threshold(scores_cal, pos_indices_cal, alpha: float, *, cluster_ids_cal=None,
-                      k_min: int = 32, k_max: int = 4096, ranks_cal=None):
+                      k_min: int = 32, k_max: int = 4096, ranks_cal=None, n_quantiles=None):
     """Largest lambda whose CRC upper bound on the expected FNR is <= alpha.
 
     scores_cal: (n_cal, N) score matrix; pos_indices_cal: list of arrays of true-positive columns.
@@ -61,8 +363,16 @@ def fnr_crc_threshold(scores_cal, pos_indices_cal, alpha: float, *, cluster_ids_
 
     To match the paper's primary unclipped fold-cluster conformal evaluation, pass
     ``cluster_ids_cal=<fold_ids>``, ``k_min=0``, and ``k_max=gallery_size``.
+    Pass ``n_quantiles=2001`` to use the report's grid instead of exact breakpoints.
     """
     scores_cal = np.asarray(scores_cal)
+    unclipped = ranks_cal is None and k_min == 0 and k_max >= scores_cal.shape[1]
+    if unclipped:
+        positives = [scores_cal[r, np.asarray(p, dtype=np.intp)] for r, p in enumerate(pos_indices_cal)]
+        result, = fnr_crc_from_positive_scores(
+            positives, [alpha], cluster_ids=cluster_ids_cal, n_quantiles=n_quantiles,
+        )
+        return dict(result, k_min=k_min, k_max=k_max)
     ranks_cal = rank_index(scores_cal) if ranks_cal is None else ranks_cal
     use = [r for r, pos in enumerate(pos_indices_cal) if len(pos) > 0]
     if not use:
@@ -77,18 +387,9 @@ def fnr_crc_threshold(scores_cal, pos_indices_cal, alpha: float, *, cluster_ids_
         pos_scores.append(np.sort(s[band]))
         always.append(int((~fin_p | (rk > k_max)).sum()))
         npos.append(len(p))
-    finite = np.concatenate([s[np.isfinite(s)] for s in pos_scores] + [np.array([])])
-    grid = np.r_[-np.inf, np.unique(finite), np.inf]
-    q_losses = np.empty((len(use), len(grid)))
-    for i, s in enumerate(pos_scores):
-        q_losses[i] = (always[i] + np.searchsorted(s, grid, side="left")) / float(npos[i])
-    unit_losses, n_units = _aggregate_clusters(q_losses, use, cluster_ids_cal)
-    upper = (unit_losses.sum(axis=0) + 1.0) / (float(n_units) + 1.0)
-    feasible = np.flatnonzero(upper <= alpha)
-    j = int(feasible[-1]) if len(feasible) else 0
-    return dict(alpha=float(alpha), lambda_=float(grid[j]), n_units=int(n_units),
-                calibration_fnr=float(unit_losses[:, j].mean()), crc_upper=float(upper[j]),
-                certified=bool(len(feasible)), k_min=k_min, k_max=k_max)
+    clusters = None if cluster_ids_cal is None else [cluster_ids_cal[r] for r in use]
+    result, = _fnr_crc_cutoffs(pos_scores, np.asarray(always), npos, [alpha], clusters, n_quantiles)
+    return dict(result, k_min=k_min, k_max=k_max)
 
 
 # ---------------------------------------------------------------------------
@@ -703,13 +1004,23 @@ def ece(probs, y, n_bins: int = 15) -> float:
 # ---------------------------------------------------------------------------
 # Precomputed lookup tables
 # ---------------------------------------------------------------------------
+#: Default tables: pure-MIT ``--rescore3d`` score ``sw * sqrt(TM_ms * lrLDDT)`` (span-normalised
+#: clean-room TM, ``cpp/zerop_tm_ms.h``); refit code in benchmarks/sva_refit/.
+#: ``*_legacy`` tables: paper-v1 ``--rescore3d-legacy`` score ``sw * sqrt(TM * LDDT)``
+#: (Foldseek 2-pass TM-align, all-pair LDDT). Both sets use ca_reflect descriptors,
+#: ``55*cos - 20`` and the same SCOPe40 q1000 / CATH S40 calibration pairs.
 SVA_TABLES = {
-    "scope_aa14": "sva_lookup_scope_q1000_0p_polymer_null_swrev3d_aa14.csv",
-    "scope_aa00": "sva_lookup_scope_q1000_0p_polymer_null_swrev3d_aa00.csv",
-    "cath_aa14": "sva_lookup_cath_0p_polymer_null_swrev3d_aa14.csv",
-    "cath_aa00": "sva_lookup_cath_0p_polymer_null_swrev3d_aa00.csv",
+    "scope_aa14": "sva_lookup_scope_q1000_ca_reflect_mit3d_tmms_aa14_20261211_97f7ee5f.csv",
+    "scope_aa00": "sva_lookup_scope_q1000_ca_reflect_mit3d_tmms_aa00_20261211_97f7ee5f.csv",
+    "cath_aa14": "sva_lookup_cath_ca_reflect_mit3d_tmms_aa14_20261211_97f7ee5f.csv",
+    "cath_aa00": "sva_lookup_cath_ca_reflect_mit3d_tmms_aa00_20261211_97f7ee5f.csv",
+    "scope_aa14_legacy": "sva_lookup_scope_q1000_0p_polymer_null_swrev3d_aa14.csv",
+    "scope_aa00_legacy": "sva_lookup_scope_q1000_0p_polymer_null_swrev3d_aa00.csv",
+    "cath_aa14_legacy": "sva_lookup_cath_0p_polymer_null_swrev3d_aa14.csv",
+    "cath_aa00_legacy": "sva_lookup_cath_0p_polymer_null_swrev3d_aa00.csv",
 }
-CRC_TABLES = tuple(SVA_TABLES.keys())
+SVA_MODES = ("mit", "legacy")
+CRC_TABLES = ("scope_aa14_legacy", "scope_aa00_legacy", "cath_aa14_legacy", "cath_aa00_legacy")
 CRC_LEVELS = ("sfam_excl", "fold_excl", "superfamily", "fold")
 _CRC_LEVEL_ALIASES = {
     "sfam": "superfamily", "hom": "superfamily", "homology": "superfamily",
@@ -733,14 +1044,12 @@ def normalize_crc_level(level: str) -> str:
     return canonical
 
 
-def default_cal_table(aa_weight: float | None, panel: str = "scope") -> str:
-    """Choose the shipped calibration table for the panel and amino-acid weight."""
+def default_cal_table(aa_weight: float | None, panel: str = "scope", *, mode: str = "mit") -> str:
+    """Choose the calibration table for the panel, amino-acid weight and 3D score."""
     if panel not in ("scope", "cath"):
         raise ValueError(f"Unknown calibration panel {panel!r}. Choose scope or cath.")
-    if aa_weight == 0.0:
-        return f"{panel}_aa00"
-    table = f"{panel}_aa14"
-    if aa_weight is not None and not abs(aa_weight - K.AA_WEIGHT) < 1e-6:
+    table = sva_table_name(f"{panel}_aa00" if aa_weight == 0.0 else f"{panel}_aa14", mode)
+    if aa_weight is not None and aa_weight != 0.0 and not abs(aa_weight - K.AA_WEIGHT) < 1e-6:
         print(f"Warning: no calibration table for aa_weight={aa_weight:g}. Using {table}, "
               f"which was calibrated at aa_weight={K.AA_WEIGHT:g}.", file=sys.stderr)
     return table
@@ -750,10 +1059,12 @@ class Stage2CRCLookup:
     """Certified Stage-2 cutoffs from 999 SCOPe40 and 1,000 CATH S40 calibration queries.
 
     The tables use ``ca_reflect`` descriptors, a ``55*cos - 20`` base
-    substitution score, int8 ``swrev3d`` rescoring, and Stage-1 top4096.
+    substitution score, int8 ``swrev3d`` rescoring, and Stage-1 top4096. Callers must identify their score as legacy.
     """
 
-    def __init__(self, table: str = "scope_aa14"):
+    def __init__(self, table: str = "scope_aa14_legacy", *, mode: str = "mit"):
+        if mode != "legacy":
+            raise ValueError("Stage-2 CRC requires legacy 2-pass TM-align scores. MIT scores need a CRC refit.")
         if table not in CRC_TABLES:
             raise ValueError(f"Unknown calibration table {table!r}. Choose from {', '.join(CRC_TABLES)}.")
         self.table = table
@@ -782,19 +1093,42 @@ class Stage2CRCLookup:
                     n_clusters=int(data["n_clusters"]), n_eligible_queries=int(data["n_eligible_queries"]))
 
 
-class SVALookup:
-    """Map primary 0p scores (swrev3d, i.e. scalar 2-pass TM-align 3D rescoring) to calibrated
-    hierarchy probabilities using a shipped Simplified Venn-Abers lookup table.
+def sva_table_name(table: str = "scope_aa14", mode: str = "mit") -> str:
+    """Return the ``SVA_TABLES`` key for a panel/weight name and a 3D score mode.
 
-    Shipped tables use ``ca_reflect`` polymer-null descriptors, a ``55*cos - 20`` base
-    substitution score, and scalar 2-pass ``--rescore3d``. Select the development panel
-    (SCOPe40 q1000 or CATH S40) and amino-acid weight (1.4 or 0.0) matching the search.
+    ``mode="mit"`` (default ``--rescore3d``) or ``mode="legacy"`` (``--rescore3d-legacy``).
+    ``table`` may already carry the ``_legacy`` suffix; it must then agree with ``mode``.
+    """
+    if mode not in SVA_MODES:
+        raise ValueError(f"mode must be one of {SVA_MODES} (got {mode!r})")
+    base = table[:-len("_legacy")] if table.endswith("_legacy") else table
+    if table != base and mode != "legacy":
+        raise ValueError(f"table {table!r} is a legacy table but mode={mode!r}")
+    key = base + "_legacy" if mode == "legacy" else base
+    if key not in SVA_TABLES:
+        raise KeyError(f"unknown SVA table {table!r}; choose from {sorted(SVA_TABLES)}")
+    return key
+
+
+class SVALookup:
+    """Map 3D-rescored 0p scores to calibrated hierarchy probabilities using a shipped
+    Simplified Venn-Abers lookup table.
+
+    Default tables (``scope_aa14``, ``scope_aa00``, ``cath_aa14``, ``cath_aa00``) are fit on the
+    pure-MIT ``--rescore3d`` score ``sw * sqrt(TM_ms * lrLDDT)``. The ``*_legacy`` tables
+    (or ``mode="legacy"``) are fit on the paper-v1 ``--rescore3d-legacy`` score (Foldseek
+    2-pass TM-align x all-pair LDDT). All tables use ``ca_reflect`` descriptors and a
+    ``55*cos - 20`` base substitution score. Select the development panel (SCOPe40 q1000 or
+    CATH S40), amino-acid weight (1.4 or 0.0) and 3D mode matching the search.
     """
 
-    def __init__(self, table: str = "scope_aa14", csv_path=None):
+    def __init__(self, table: str = "scope_aa14", csv_path=None, mode: str | None = None):
         if csv_path is None:
-            fh = resources.files("zerop.data").joinpath("sva", SVA_TABLES[table]).open("r")
+            key = sva_table_name(table, mode or ("legacy" if table.endswith("_legacy") else "mit"))
+            self.table = key
+            fh = resources.files("zerop.data").joinpath("sva", SVA_TABLES[key]).open("r")
         else:
+            self.table = None
             fh = open(csv_path)
         with fh:
             reader = csv.DictReader(fh)

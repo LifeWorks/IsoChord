@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -33,17 +34,27 @@ def mini_db(tmp_path_factory):
     return createdb(ents, td / "db")
 
 
+# Kernel-level tests run the default pure-MIT --rescore3d score. Set ZEROP_TEST_RESCORE3D=legacy
+# (TM-align build) to rerun them on --rescore3d-legacy; branch-and-bound must be exact for both.
+LEGACY3D = os.environ.get("ZEROP_TEST_RESCORE3D", "").strip().lower() == "legacy"
+
+
 def _run_search(q, t, out, *args, check=True):
     exe = kernels.find_kernel("sw_fast_0p_mmap")
+    args = [str(a) for a in args]
+    if LEGACY3D:
+        args = ["--rescore3d-legacy" if a == "--rescore3d" else a for a in args]
     return subprocess.run(
-        [str(exe), "search", str(q), str(t), str(out), "--threads", "2", "--topk", "8", *map(str, args)],
+        [str(exe), "search", str(q), str(t), str(out), "--threads", "2", "--topk", "8", *args],
         capture_output=True, text=True, check=check,
     )
 
 
-def _need_tmalign():
-    if not kernels.has_tmalign("sw_fast_0p_mmap"):
-        pytest.skip("MIT build without TM-align")
+def _need_rescore3d():
+    if not kernels.has_rescore3d("sw_fast_0p_mmap"):
+        pytest.skip("kernel without --rescore3d")
+    if LEGACY3D and not kernels.has_tmalign("sw_fast_0p_mmap"):
+        pytest.skip("--rescore3d-legacy needs a TM-align build")
 
 
 def _cqr_dict(eta=(1.0, 1.0, 1.0)):
@@ -74,7 +85,7 @@ def _write_cqr(path, model=None, eta=(1.0, 1.0, 1.0)):
 @pytest.mark.parametrize("k", [1, 2, 3, 5])
 @pytest.mark.parametrize("vec3d", [False, True])
 def test_bnb_exact_byte_identical_to_unpruned(tmp_path, mini_db, k, vec3d):
-    _need_tmalign()
+    _need_rescore3d()
     isas = ["avx2"] + (["vnni256"] if kernels.has_vnni256("sw_fast_0p_mmap") else [])
     mode_args = ["--vec3d", "--tm-fast1"] if vec3d else []
     for isa in isas:
@@ -104,7 +115,7 @@ def test_bnb_exact_byte_identical_to_unpruned(tmp_path, mini_db, k, vec3d):
 
 @needs_mmap
 def test_bnb_exact_fp32_byte_identical_to_unpruned(tmp_path, mini_db):
-    _need_tmalign()
+    _need_rescore3d()
     base_out = tmp_path / "base_fp32.tsv"
     bnb_out = tmp_path / "bnb_fp32.tsv"
     common = [
@@ -118,7 +129,7 @@ def test_bnb_exact_fp32_byte_identical_to_unpruned(tmp_path, mini_db):
 
 @needs_mmap
 def test_bnb_exact_comp_bias_without_self_hits_byte_identical(tmp_path, mini_db):
-    _need_tmalign()
+    _need_rescore3d()
     base_out = tmp_path / "base_cb.tsv"
     bnb_out = tmp_path / "bnb_cb.tsv"
     common = ["--max-out", "2", "--rev", "--comp-bias", "--rescore3d", "--isa", "avx2"]
@@ -129,7 +140,7 @@ def test_bnb_exact_comp_bias_without_self_hits_byte_identical(tmp_path, mini_db)
 
 @needs_mmap
 def test_bnb_exact_single_query_byte_identical_to_unpruned(tmp_path, mini_db):
-    _need_tmalign()
+    _need_rescore3d()
     qlist = tmp_path / "qlist.txt"
     qlist.write_text(PDBS[0].stem + "\n")
     base_out = tmp_path / "base_q1.tsv"
@@ -142,7 +153,7 @@ def test_bnb_exact_single_query_byte_identical_to_unpruned(tmp_path, mini_db):
 
 @needs_mmap
 def test_bnb_exact_stage1_thresh_byte_identical_to_unpruned(tmp_path, mini_db):
-    _need_tmalign()
+    _need_rescore3d()
     base_out = tmp_path / "base_thresh.tsv"
     bnb_out = tmp_path / "bnb_thresh.tsv"
     common = [
@@ -158,7 +169,7 @@ def test_bnb_exact_stage1_thresh_byte_identical_to_unpruned(tmp_path, mini_db):
 
 @needs_mmap
 def test_bnb_cqr_unit_shift_matches_exact_bit_for_bit(tmp_path, mini_db):
-    _need_tmalign()
+    _need_rescore3d()
     model = _write_cqr(tmp_path / "cqr_unit.json")
     exact_out = tmp_path / "exact.tsv"
     cqr_out = tmp_path / "cqr.tsv"
@@ -173,7 +184,7 @@ def test_bnb_cqr_unit_shift_matches_exact_bit_for_bit(tmp_path, mini_db):
 
 @needs_mmap
 def test_bnb_cqr_uses_stage1_cosine_feature(tmp_path, mini_db):
-    _need_tmalign()
+    _need_rescore3d()
     model_data = _cqr_dict(eta=(0.0, 0.0, 0.0))
     model_data["w1"][6] = 1.0
     model = _write_cqr(tmp_path / "cqr_s1.json", model=model_data)
@@ -193,7 +204,7 @@ def test_bnb_cqr_uses_stage1_cosine_feature(tmp_path, mini_db):
 
 @needs_mmap
 def test_bnb_cqr_aggressive_model_skips_extra_3d_calls(tmp_path, mini_db):
-    _need_tmalign()
+    _need_rescore3d()
     model = _write_cqr(tmp_path / "cqr_aggressive.json", eta=(1e-6, 1e-6, 1e-6))
     base_out = tmp_path / "base.tsv"
     cqr_out = tmp_path / "cqr.tsv"
@@ -219,7 +230,7 @@ def test_bnb_cqr_aggressive_model_skips_extra_3d_calls(tmp_path, mini_db):
     ("bad_bin_count", "bin_eta.size()"),
 ])
 def test_bnb_cqr_model_validation_errors(tmp_path, mini_db, kind, expected):
-    _need_tmalign()
+    _need_rescore3d()
     model_path = tmp_path / f"{kind}.json"
     if kind == "malformed":
         model_path.write_text('{"schema": ')
@@ -256,9 +267,10 @@ def test_bnb_cqr_model_validation_errors(tmp_path, mini_db, kind, expected):
     (["--rev", "--rescore3d", "--max-out", "1", "--bnb-exact", "--dump-pre3d", "PRE3D"], "--dump-pre3d"),
     (["--rev", "--rescore3d", "--max-out", "1", "--bnb-exact", "--t548-neg-3d"], "--t548-neg-3d"),
     (["--rev", "--rescore3d", "--max-out", "1", "--bnb-exact", "--cands-tsv", "CANDS"], "--cands-tsv"),
+    (["--rev", "--rescore3d-legacy", "--max-out", "1", "--bnb-cqr", "MODEL"], "fit on the MIT TM_ms score"),
 ])
 def test_bnb_kernel_rejects_invalid_combinations(tmp_path, mini_db, args, expected):
-    _need_tmalign()
+    _need_rescore3d()
     model = _write_cqr(tmp_path / "valid_cqr.json")
     args = [str(model) if x == "MODEL" else str(tmp_path / "x.tsv") if x in ("PRE3D", "CANDS") else x for x in args]
     r = _run_search(mini_db, mini_db, tmp_path / "out.tsv", *args, check=False)
@@ -337,6 +349,7 @@ def test_cli_bnb_options_forwarded(monkeypatch, tmp_path, cmd, mode):
     ({"bnb_exact": True, "extra": ("--cands-tsv", "cands.tsv")}, "--cands-tsv"),
     ({"bnb_exact": True, "stage1_thresh": -1.0, "max_out": None}, "require max_out > 0"),
     ({"bnb_exact": True, "extra": ("--t548-neg-3d",)}, "--t548-neg-3d"),
+    ({"bnb_cqr": "model.json", "rescore3d": "legacy"}, "fit on the MIT TM_ms score"),
 ])
 def test_python_bnb_validation_errors_before_kernel(monkeypatch, tmp_path, kwargs, expected):
     def fail_if_called(*args, **kw):
@@ -360,6 +373,7 @@ def test_python_bnb_validation_errors_before_kernel(monkeypatch, tmp_path, kwarg
     ["--bnb-exact", "--rescore3d", "on", "--gate-enable", "--gate-thresh", "1"],
     ["--bnb-exact", "--rescore3d", "on", "--gate-enable", "--gate-thresh", "1", "--skip-rev-early"],
     ["--bnb-exact", "--rescore3d", "on", "--dump-pre3d", "pre.tsv"],
+    ["--bnb-cqr", "model.json", "--rescore3d", "legacy"],
 ])
 def test_cli_bnb_validation_errors_without_traceback(monkeypatch, capsys, tmp_path, cmd, bad_args):
     monkeypatch.chdir(tmp_path)
@@ -379,7 +393,7 @@ def test_cli_bnb_validation_errors_without_traceback(monkeypatch, capsys, tmp_pa
 
 @needs_mmap
 def test_bnb_cqr_empty_path_rejected_and_tm_gt_1_parity(tmp_path):
-    _need_tmalign()
+    _need_rescore3d()
     import copy
     ents = featurize_files(PDBS[:2], workers=1)
     # Create an ungapped short synthetic helix-like 2-target inversion test where score_3d > score_1d (K/(K-1) > 1):
@@ -432,3 +446,14 @@ def test_bnb_cqr_empty_path_rejected_and_tm_gt_1_parity(tmp_path):
         _run_search(qdb, tdb, base_out, "--max-out", "1", "--rev", "--rescore3d", *mode_args)
         _run_search(qdb, tdb, bnb_out, "--max-out", "1", "--rev", "--rescore3d", "--bnb-exact", *mode_args)
         assert bnb_out.read_bytes() == base_out.read_bytes()
+
+
+@pytest.mark.parametrize("cmd", ["search", "easy-search"])
+def test_cli_bnb_cqr_rejects_legacy_score_with_clear_message(monkeypatch, capsys, tmp_path, cmd):
+    monkeypatch.chdir(tmp_path)
+    positional = ["search", "qdb", "tdb"] if cmd == "search" else ["easy-search", "Q", "T"]
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main([*positional, "-o", "out.tsv", "--bnb-cqr", "model.json", "--rescore3d", "legacy",
+                  "--max-out", "5"])
+    assert excinfo.value.code != 0
+    assert "fit on the MIT TM_ms score" in capsys.readouterr().err

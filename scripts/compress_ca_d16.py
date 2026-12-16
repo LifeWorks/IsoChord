@@ -8,6 +8,7 @@ import mmap
 import os
 import struct
 import sys
+import tempfile
 import time
 import zlib
 from pathlib import Path
@@ -22,7 +23,7 @@ DOM_REC_SIZE = struct.calcsize(DOM_REC_FMT)
 CA_D16_MAGIC = b"0PCAD16\x00"
 CA_D16_FLAG_META_CRC32 = 1
 CA_D16_HDR_FMT = "<8sIIQdQIIQQ"
-CA_D16_JUMP_FMT = "<QfffI"
+CA_D16_JUMP_FMT = "<QIIII"
 
 
 def _quant_scalar(f: float, scale: float) -> tuple[bool, int]:
@@ -76,14 +77,25 @@ def compress_ca(
 
             anchors = np.zeros((n_doms, 3), dtype=np.float32)
             deltas = np.zeros(total_res * 3, dtype=np.int16)
-            jumps: list[tuple[int, float, float, float]] = []
+            jumps: list[tuple[int, int, int, int]] = []
+            seg_path = Path(f"{prefix}.seg_i32")
+            segments = np.fromfile(seg_path, dtype="<i4") if seg_path.exists() else None
+            if segments is not None and (segments.size != total_res or seg_path.stat().st_size != 4 * total_res):
+                raise ValueError(f"{seg_path} must contain one int32 per residue")
+            segment_breaks = np.zeros(total_res, dtype=bool) if segments is not None else None
 
             for d in range(n_doms):
                 res_off, _, _, L, _, _, _, _ = struct.unpack_from(
                     DOM_REC_FMT, mm, DB_HDR_SIZE + d * DOM_REC_SIZE
                 )
+                if res_off > total_res or L > total_res - res_off:
+                    raise ValueError(f"Invalid residue span for domain {d}")
                 if L == 0:
                     continue
+                if segment_breaks is not None:
+                    segment_breaks[res_off + 1:res_off + L] = (
+                        segments[res_off + 1:res_off + L] != segments[res_off:res_off + L - 1]
+                    )
                 ca = np.frombuffer(mc, dtype=np.float32, count=3 * L, offset=res_off * 12).reshape(3, L)
                 anchors[d] = ca[:, 0]
                 if L == 1:
@@ -119,7 +131,9 @@ def compress_ca(
                                 cur = [qx, qy, qz]
                                 continue
                     out_d[:, i] = -32768
-                    jumps.append((res_off + i, fx, fy, fz))
+                    # Preserve raw float bits, including NaN payloads and signed zero.
+                    x, y, z = ca.view(np.uint32)[:, i]
+                    jumps.append((res_off + i, int(x), int(y), int(z)))
                     cur = [_quant_scalar(fx, scale)[1], _quant_scalar(fy, scale)[1], _quant_scalar(fz, scale)[1]]
 
             jumps.sort(key=lambda j: j[0])
@@ -146,9 +160,8 @@ def compress_ca(
                             cur = [_quant_scalar(float(anchors[d, c]), scale)[1] for c in range(3)]
                             for i in range(1, L):
                                 if np.any(dd[:, i] == -32768):
-                                    jx, jy, jz = jmap[res_off + i]
-                                    rec[:, i] = (jx, jy, jz)
-                                    cur = [_quant_scalar(jx, scale)[1], _quant_scalar(jy, scale)[1], _quant_scalar(jz, scale)[1]]
+                                    rec.view(np.uint32)[:, i] = jmap[res_off + i]
+                                    cur = [_quant_scalar(float(v), scale)[1] for v in rec[:, i]]
                                 else:
                                     for c in range(3):
                                         cur[c] += int(dd[c, i])
@@ -175,11 +188,10 @@ def compress_ca(
     jumps_off = (raw_jumps_off + 7) & ~7
     pad_bytes = jumps_off - raw_jumps_off
 
-    tmp_path = out_path.with_name(out_path.name + ".tmp")
     hdr = struct.pack(
         CA_D16_HDR_FMT,
         CA_D16_MAGIC,
-        1,
+        2 if segment_breaks is not None else 1,
         n_doms,
         total_res,
         float(scale),
@@ -189,15 +201,24 @@ def compress_ca(
         doms_crc,
         0,
     )
-    with open(tmp_path, "wb") as fo:
-        fo.write(hdr)
-        fo.write(anchors.tobytes())
-        fo.write(deltas.tobytes())
-        if pad_bytes:
-            fo.write(b"\x00" * pad_bytes)
-        for gidx, jx, jy, jz in jumps:
-            fo.write(struct.pack(CA_D16_JUMP_FMT, gidx, jx, jy, jz, 0))
-    os.replace(tmp_path, out_path)
+    with tempfile.NamedTemporaryFile(dir=out_path.parent, prefix=f"{out_path.name}.", delete=False) as fo:
+        tmp_path = Path(fo.name)
+        try:
+            fo.write(hdr)
+            anchors.tofile(fo)
+            deltas.tofile(fo)
+            if pad_bytes:
+                fo.write(b"\x00" * pad_bytes)
+            for gidx, jx, jy, jz in jumps:
+                fo.write(struct.pack(CA_D16_JUMP_FMT, gidx, jx, jy, jz, 0))
+            if segment_breaks is not None:
+                np.packbits(segment_breaks, bitorder="little").tofile(fo)
+            fo.flush()
+            os.fsync(fo.fileno())
+            fo.close()
+            os.replace(tmp_path, out_path)
+        finally:
+            tmp_path.unlink(missing_ok=True)
 
     out_bytes = out_path.stat().st_size
     in_bytes = total_res * 12

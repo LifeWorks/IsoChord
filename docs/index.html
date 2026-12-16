@@ -317,6 +317,18 @@
     border-radius: 3px;
   }
 
+  /* ---------- Runnable command blocks (section 8) ---------- */
+  pre.press-cmd {
+    font-family: var(--mono);
+    font-size: 0.8rem;
+    line-height: 1.5;
+    background: var(--wash);
+    padding: 0.8rem 1rem;
+    border-radius: 4px;
+    overflow-x: auto;
+    white-space: pre;
+  }
+
   /* ---------- Interactive Figure Frame (774px wide, hairline rules) ---------- */
   .press-figure {
     max-width: var(--figure-measure);
@@ -622,6 +634,7 @@
     <a href="#sec-null">5. Unfolded-Chain Null</a>
     <a href="#sec-bench">6. Benchmarks &amp; Speed</a>
     <a href="#sec-crispr">7. CRISPR-Cas &amp; Dead Mutants</a>
+    <a href="#sec-run">8. Run zerop v2</a>
   </nav>
 </details>
 
@@ -636,6 +649,7 @@
     <li><a href="#sec-null"><span class="toc-num">5</span>Unfolded-chain null</a></li>
     <li><a href="#sec-bench"><span class="toc-num">6</span>Retrieval &amp; speed</a></li>
     <li><a href="#sec-crispr"><span class="toc-num">7</span>CRISPR-Cas &amp; mutants</a></li>
+    <li><a href="#sec-run"><span class="toc-num">8</span>Run zerop v2</a></li>
   </ol>
 </aside>
 
@@ -650,6 +664,8 @@
       <a href="https://www.biorxiv.org/content/10.64898/2026.12.03.771265v1">Paper (bioRxiv, doi:10.64898/2026.12.03.771265)</a>
       <span class="sep">&middot;</span>
       <a href="https://github.com/ronboger/zerop">Code (MIT, github.com/ronboger/zerop)</a>
+      <span class="sep">&middot;</span>
+      <a href="https://0psearch.com">Web search (0psearch.com)</a>
       <span class="sep">&middot;</span>
       <span>0 neural weights</span>
       <span class="sep">&middot;</span>
@@ -1081,6 +1097,36 @@
       Left: exact alignment across 30 known RuvC/HNH catalytic correspondences in dCas9 (<code>4oo8</code>, already D10A/H840A), LbCas12a, OgeuIscB, and ISDra2 TnpB; toggle above to inspect fixed-backbone in-silico alanine mutagenesis. Live <code>DaliLite.v5</code> leads at 26/30 (86.7%, 4/5 on dCas9 A&ndash;IscB) where multi-hundred-residue insertions stretch local gap penalties. Right: <code>0p</code> places both HEPN2 sites at exact &Delta;=0 across wild-type and double-alanine dead Cas13 crystal structures even with zero sequence weight (<code>w<sub>AA</sub> = 0</code>).
     </figcaption>
   </figure>
+
+  <!-- SECTION 8 -->
+  <h2 id="sec-run"><span class="sec-num">8</span>Run zerop v2: install, download, search</h2>
+  <p>
+    Search in the browser at <a href="https://0psearch.com">0psearch.com</a> (SCOPe40, CATH S40, PDB50, AFDB-Clusters 2.0M, BFVD30 and ESM-Clusters 1.6M), or run <code>zerop</code> locally. Install the MIT build and check it:
+  </p>
+<pre class="press-cmd">git clone --branch v2 https://github.com/ronboger/zerop.git &amp;&amp; cd zerop
+pip install -e .
+cmake -S . -B build -DZEROP_WITH_TMALIGN=OFF -DZEROP_WITH_CUDA=ON   # drop CUDA for CPU-only
+cmake --build build -j
+zerop --version      # zerop 2.0.0
+zerop --self-test    # zerop self-test: OK</pre>
+  <p>
+    Search AFDB-Clusters 2.0M on one GPU with the diagonal prefilter (<code>--stage1-mode diag</code>) and pLDDT weighting (<code>--conf-weight</code>), using the compact database from the Zenodo record (files and checksums in its <code>databases.json</code>):
+  </p>
+<pre class="press-cmd">zerop createdb query.pdb -o query
+zerop search query afdb_2m --gpu 0 --stage1-mode diag --diag-d 256 --diag-bits 1 \
+  --diag-load-index afdb_2m.diag_d256_b1_conf.diagidx --conf-weight --rescore3d off --topk 1000 -o hits.tsv</pre>
+  <p>
+    Build a compact, GPU-indexed database from your own PDB/mmCIF files (<code>compressca</code> writes lossless <code>.ca_d16</code> coordinates):
+  </p>
+<pre class="press-cmd">zerop createdb my_pdbs/ -o mydb --bfactor-is-plddt   # pLDDT from AlphaFold B-factors -> mydb.conf_u8
+zerop compressca mydb --delete-ca
+zerop diag-index mydb --diag-d 256 --diag-bits 1 --conf-weight
+zerop search query mydb --gpu 0 --stage1-mode diag --diag-d 256 --diag-bits 1 \
+  --diag-load-index mydb.diag_d256_b1_conf.diagidx --conf-weight --rescore3d off -o hits.tsv
+zerop search query mydb --rescore3d on -o hits3d.tsv       # CPU: SW &times; &radic;(TM<sub>ms</sub> &times; lrLDDT)</pre>
+  <p>
+    AFDB-2M <code>diag</code> runs on an 11&nbsp;GB GPU without confidences and on a 16&nbsp;GB GPU with <code>--conf-weight</code>. See the <a href="https://github.com/ronboger/zerop#install--quickstart-humans--coding-agents">README quickstart</a> for every database and the calibrated (<code>zerop calibrate</code>) and Mondrian CQR (<code>--bnb-cqr</code>) options.
+  </p>
 
   <footer class="press-footer">
     Standalone interactive companion for <code>0p</code> (<code>github.com/ronboger/zerop</code>) &middot; MIT License &middot; All numbers match audited manuscript receipts.<br />

@@ -15,7 +15,7 @@ static constexpr uint32_t CA_D16_FLAG_META_CRC32 = 1u;
 
 struct CaD16Header {
     char     magic[8];     // "0PCAD16\0"
-    uint32_t version;      // 1
+    uint32_t version;      // 1: coordinates; 2: coordinates followed by segment break bits
     uint32_t n_doms;
     uint64_t total_res;
     double   scale;        // e.g. 1000.0 (0.001 A grid)
@@ -42,8 +42,10 @@ struct CaD16View {
     size_t           anchors_off = 0;
     size_t           deltas_off = 0;
     size_t           jumps_off = 0;
+    size_t           segment_off = 0;
     const float*     anchors = nullptr;   // [n_doms * 3]
     const int16_t*   deltas = nullptr;    // [total_res * 3], per-domain SoA
+    const uint8_t*   segment_breaks = nullptr;
     const CaD16Jump* jumps = nullptr;     // [n_jumps], sorted by global_res_idx, 8-byte aligned
 };
 
@@ -123,7 +125,7 @@ inline bool ca_d16_open_view(
     }
     CaD16Header hdr{};
     std::memcpy(&hdr, data, sizeof(hdr));
-    if (hdr.version != 1) {
+    if (hdr.version != 1 && hdr.version != 2) {
         std::cerr << "ERROR: unsupported .ca_d16 version " << hdr.version << " in " << path_label << "\n";
         return false;
     }
@@ -153,6 +155,11 @@ inline bool ca_d16_open_view(
         !ca_d16_checked_add(off2, jumps_bytes, total_need)) {
         std::cerr << "ERROR: .ca_d16 size overflow in " << path_label << "\n";
         return false;
+    }
+    const size_t segment_off = total_need;
+    if (hdr.version == 2) {
+        const size_t bytes = hdr.total_res / 8 + (hdr.total_res % 8 != 0);
+        if (!ca_d16_checked_add(total_need, bytes, total_need)) return false;
     }
     if (size < total_need) {
         std::cerr << "ERROR: truncated .ca_d16 file " << path_label
@@ -184,13 +191,27 @@ inline bool ca_d16_open_view(
     view.anchors_off = sizeof(CaD16Header);
     view.deltas_off  = off1;
     view.jumps_off   = off2;
+    if (hdr.version == 2) {
+        view.segment_off = segment_off;
+        view.segment_breaks = data + segment_off;
+    }
     view.anchors     = (const float*)(data + view.anchors_off);
     view.deltas      = (const int16_t*)(data + view.deltas_off);
     view.jumps       = jumps_ptr;
     return true;
 }
 
+inline void ca_d16_decode_segments(const CaD16View& view, uint64_t offset, uint32_t length, int32_t* out) {
+    int32_t segment = 1;
+    for (uint32_t i = 0; i < length; ++i) {
+        const uint64_t row = offset + i;
+        if (i) segment += (view.segment_breaks[row / 8] >> (row % 8)) & 1u;
+        out[i] = segment;
+    }
+}
+
 inline const CaD16Jump* ca_d16_find_jump(const CaD16View& view, uint64_t gidx) {
+    if (!view.n_jumps) return nullptr;
     const CaD16Jump* lo = view.jumps;
     const CaD16Jump* hi = view.jumps + view.n_jumps;
     const CaD16Jump* it = std::lower_bound(

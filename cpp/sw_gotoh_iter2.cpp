@@ -11,13 +11,14 @@
 //                                 + sum_a pBack[a] * M[seq_i][a];  cell += round_int8(scale*deltaS_i)
 //                      M = round_half_away(aa_weight * log2(P[i][j]/(p_i p_j)))  (BLOSUM62 log-odds;
 //                      aa_weight=0 -> zero matrix -> zero bias)
-//   --rescore3d      : score_out *= sqrt(alnLDDT * alnTMscore) on the fwd traceback, using
-//                      CA-only lDDT (Mariani et al. 2013; 15 A inclusion radius, <0.5/<1/<2/<4 A
-//                      thresholds, all-query-neighbor normalization) and an approximate TM-score
-//                      (Zhang & Skolnick 2004/2005) from zerop_tm_mit.h (MIT; Horn 1987 quaternion
-//                      superposition, fragment-seeded search with search-time and final d0, max of
-//                      the two), normLen = min(qEnd-qStart, tEnd-tStart).
-#include "zerop_tm.h"  // MIT TM-score (zerop_tm_mit.h) + small shared helpers
+//   --rescore3d      : score_out *= sqrt(TM_ms * lrLDDT) on the fwd traceback (pure MIT,
+//                      zerop_tm.h): TM_ms normalised by alignment span; lrLDDT = lDDT over
+//                      long-range (|i-j| >= 12) query contacts, all-pair lDDT if there are none.
+//   --rescore3d-legacy: score_out *= sqrt(alnLDDT * alnTMscore) (paper v1) on the fwd traceback:
+//                      CA-only all-pair lDDT (Mariani et al. 2013) and the approximate TM-score
+//                      of Foldseek's GPL-3.0 TM-align library, normLen = min(qEnd-qStart,
+//                      tEnd-tStart). Only available in -DZEROP_WITH_TMALIGN=ON (GPL) builds.
+#include "zerop_tm.h"  // MIT TM_ms; optional legacy TM-align (CMake option ZEROP_WITH_TMALIGN)
 #include <fstream>
 #include <sstream>
 #include <iostream>
@@ -35,7 +36,7 @@ struct Dom {
     int L = 0;
     std::vector<float> ca_xyz;   // 3L
     std::vector<int> aa;         // L, index into B62_ORDER; unknown -> 19
-    std::vector<int> fsaa;       // L, index into MMseqs2 blosum62.out letter order; unknown -> 20 (X)
+    std::vector<int> fsaa;       // L, index into stock blosum62.out letter order; unknown -> 20 (X)
     std::vector<float> feat;     // L*D, L2-normalized
 };
 
@@ -43,7 +44,7 @@ static const float B62[20][20] = {
 #include "blosum62.inc"
 };
 static const char* B62_ORDER = "ARNDCQEGHILKMFPSTWYV";
-// MMseqs2 blosum62.out letter order (no trailing X column needed; X slot kept at index 20)
+// stock blosum62.out letter order (no trailing X column needed; X slot kept at index 20)
 static const char* FS_ORDER = "ACDEFGHIKLMNPQRSTVWY";
 // blosum62.out prob matrix (1/2-bit), file letter order, 20 real rows (X row dropped)
 static const double PROBM[20][20] = {
@@ -69,8 +70,8 @@ static const double PROBM[20][20] = {
     {-1.7640,-2.4071,-3.0650,-2.0205, 2.9391,-3.0398, 1.6926,-1.3314,-1.8200,-1.0621,-0.9949,-2.0818,-2.9198,-1.4211,-1.6939,-1.6859,-1.6060,-1.2075, 2.1542, 6.5950}
 };
 
-// BLOSUM62 log-odds reconstruction following MMseqs2 (MIT) SubstitutionMatrix/BaseMatrix:
-// MMseqs2's blosum62.out stores 1/2-bit scores S_ij, background pBack, and Lambda = 0.34657.
+// following MMseqs2 (MIT) SubstitutionMatrix / BaseMatrix::generateSubMatrix:
+// blosum62.out stores 1/2-bit scores S_ij, Background pBack, and Lambda = 0.34657.
 // P_ij = exp(lambda * S_ij) * p_i * p_j => log2(P_ij / (p_i p_j)) = (lambda / ln 2) * S_ij.
 static const double PBACK_RAW[21] = {
     0.07422, 0.02469, 0.05363, 0.05431, 0.04742, 0.07415, 0.02621, 0.06792, 0.05815, 0.09891,
@@ -101,8 +102,7 @@ static void build_stock_submat(double bitFactor, short M[21][21], double pBack[2
     }
 }
 
-// Local AA composition bias, adapted from MMseqs2 (MIT) SubstitutionMatrix::calcLocalAaBiasCorrection
-// (windowSize 40) + int8 +-0.5 rounding. Copyright (c) The MMseqs2 Development Team; see THIRD_PARTY_LICENSES.md.
+// stock SubstitutionMatrix::calcLocalAaBiasCorrection (windowSize 40) + int8 +-0.5 rounding.
 static void comp_bias_int8(const int* seq, int N, const short M[21][21], const double pBack[21],
                            float scale, std::vector<float>& out) {
     const int windowSize = 40;
@@ -123,8 +123,12 @@ static void comp_bias_int8(const int* seq, int N, const short M[21][21], const d
     }
 }
 
-// 3-state Gotoh local affine SW with traceback (independent scalar implementation).
+// 3-state Gotoh local affine SW with traceback (verbatim t401 semantics).
 typedef std::vector<std::pair<int,int>> Path;
+
+// Stage-3 mode: default --rescore3d = pure-MIT sw*sqrt(TM_ms*lrLDDT) (zerop_tm.h);
+// --rescore3d-legacy = Foldseek TM-align + all-pair lDDT (needs -DZEROP_WITH_TMALIGN=ON).
+static bool g_rescore3d_legacy = false;
 static Path gotohAffineSW(const float* u, int n, int m, float gap_open, float gap_extend,
                           std::vector<float>& Hprev, std::vector<float>& Hcur,
                           std::vector<float>& Fcol, std::vector<unsigned char>& trace,
@@ -193,7 +197,7 @@ static Path gotohAffineSW(const float* u, int n, int m, float gap_open, float ga
     return path;
 }
 
-// CIGAR / pair-list serialization of a traceback path.
+// stock LDDT.cpp math: full-query 15 A neighbor norms; aligned aligned-pair scoring.
 static std::string pathToCigar(const Path& p) {
     if (p.empty()) return "";
     std::ostringstream oss;
@@ -312,10 +316,9 @@ static void kabschPathMetrics(const Path& p, const std::vector<float>& qxyz, int
 }
 
 
-// CA-only lDDT (Mariani et al., Bioinformatics 2013) over aligned pairs: 15 A inclusion radius in the
-// query, per-pair score 0.25 * #{|dq - dt| < 0.5, 1, 2, 4 A}, per-residue normalization by the full-query
-// neighbor count. Independent O(K^2) implementation.
-static float aln_lddt(const Path& p, const Dom& Q, const Dom& T) {
+// LR=true: lrLDDT (only query pairs with |i-j| >= 12); *has_lr reports whether the query has any.
+template <bool LR>
+static float aln_lddt_t(const Path& p, const Dom& Q, const Dom& T, bool* has_lr) {
     const float CUTOFF = 15.0f;
     const int n = Q.L;
     std::vector<float> norm(n, 0.0f);
@@ -327,10 +330,12 @@ static float aln_lddt(const Path& p, const Dom& Q, const Dom& T) {
         int cnt = 0;
         for (int j = 0; j < n; j++) {
             if (i == j) continue;
+            if (LR && std::abs(i - j) < 12) continue;
             float dx = xi - Q.ca_xyz[3*j], dy = yi - Q.ca_xyz[3*j+1], dz = zi - Q.ca_xyz[3*j+2];
             float d = std::sqrt(dx*dx + dy*dy + dz*dz);
             if (d < CUTOFF) cnt++;
         }
+        if (LR && cnt && has_lr) *has_lr = true;
         norm[i] = cnt ? 1.0f / cnt : std::numeric_limits<float>::infinity();
     }
     const int K = (int)p.size();
@@ -340,6 +345,7 @@ static float aln_lddt(const Path& p, const Dom& Q, const Dom& T) {
         float xi = Q.ca_xyz[3*qi], yi = Q.ca_xyz[3*qi+1], zi = Q.ca_xyz[3*qi+2];
         for (int b = a + 1; b < K; b++) {
             int qj = p[b].first;
+            if (LR && std::abs(qj - qi) < 12) continue;
             float dx = xi - Q.ca_xyz[3*qj], dy = yi - Q.ca_xyz[3*qj+1], dz = zi - Q.ca_xyz[3*qj+2];
             float dq = std::sqrt(dx*dx + dy*dy + dz*dz);
             if (dq >= CUTOFF) continue;
@@ -360,18 +366,63 @@ static float aln_lddt(const Path& p, const Dom& Q, const Dom& T) {
     }
     return cnt ? sum / cnt : 0.0f;
 }
+// lrLDDT in the default mode (all-pair lDDT if the query has no long-range contact); lDDT in legacy mode.
+static float aln_lddt(const Path& p, const Dom& Q, const Dom& T) {
+    if (!g_rescore3d_legacy) {
+        bool has_lr = false;
+        float v = aln_lddt_t<true>(p, Q, T, &has_lr);
+        if (has_lr) return v;
+    }
+    return aln_lddt_t<false>(p, Q, T, nullptr);
+}
 
-// Per-thread TM-score of the fixed SW alignment (MIT implementation in zerop_tm_mit.h:
-// Horn 1987 quaternion superposition + Zhang & Skolnick 2004/2005 fragment-seeded search;
-// search-time and final d0 passes, larger score kept). normLen = min(qEnd-qStart, tEnd-tStart).
+// Per-thread mini-TMaligner replicating stock computeAppoximateTMscore via libtmalign.a.
 struct MiniTM {
-    zptm::TmFixedAln core;
-    const Dom* q = nullptr;
-    explicit MiniTM(int L) : core(L) {}
-    void setQuery(const Dom& Q) { q = &Q; }
-    void ensureQuery(int, const Dom& Q) { q = &Q; }
+    int maxL;
+    Coordinates r1, r2, xtm, ytm, xt, xa, ya;
+    float* mem;
+    float* qx; float* qy; float* qz;
+    float* tx; float* ty; float* tz;
+    int* invmap;
+    MiniTM(int L) : maxL(L), r1(L), r2(L), xtm(L), ytm(L), xt(L) {
+        mem = zerop_alloc_aligned64_f32(6 * (size_t)maxL * 4);
+        qx  = zerop_alloc_aligned64_f32((size_t)maxL);
+        qy  = zerop_alloc_aligned64_f32((size_t)maxL);
+        qz  = zerop_alloc_aligned64_f32((size_t)maxL);
+        tx  = zerop_alloc_aligned64_f32((size_t)maxL);
+        ty  = zerop_alloc_aligned64_f32((size_t)maxL);
+        tz  = zerop_alloc_aligned64_f32((size_t)maxL);
+        invmap = new int[maxL];
+        xa.x = tx; xa.y = ty; xa.z = tz;
+        ya.x = qx; ya.y = qy; ya.z = qz;
+    }
+    ~MiniTM() { free(mem); free(qx); free(qy); free(qz); free(tx); free(ty); free(tz); delete[] invmap; }
+    int queryLen = 0;
+    void setQuery(const Dom& Q) {
+        queryLen = Q.L;
+        for (int i = 0; i < Q.L; i++) { qx[i] = Q.ca_xyz[3*i]; qy[i] = Q.ca_xyz[3*i+1]; qz[i] = Q.ca_xyz[3*i+2]; }
+    }
     double approxTM(const Path& p, const Dom& T) {
-        return core.score_path_aos(p, q->ca_xyz.data(), T.ca_xyz.data(), /*fast1=*/false);
+        int tL = T.L;
+        for (int i = 0; i < tL; i++) { tx[i] = T.ca_xyz[3*i]; ty[i] = T.ca_xyz[3*i+1]; tz[i] = T.ca_xyz[3*i+2]; }
+        if (!g_rescore3d_legacy) return zerop::tm_ms(p, qx, qy, qz, tx, ty, tz);
+        int qStart = p.front().first, qEnd = p.back().first;
+        int tStart = p.front().second, tEnd = p.back().second;
+        int normLen = std::min(qEnd - qStart, tEnd - tStart);
+        if (normLen < 1) normLen = 1;
+        std::fill(invmap, invmap + queryLen, -1);
+        for (auto& pr : p) invmap[pr.first] = pr.second;
+        float t[3], u[3][3];
+        float D0_MIN, Lnorm, score_d8, d0, d0_search, dcu0;
+        parameter_set4search(normLen, normLen, D0_MIN, Lnorm, score_d8, d0, d0_search, dcu0);
+        double local_d0_search = d0_search;
+        float rmsd0 = 0.0f;
+        int L_ali = 0;
+        double TMaln = standard_TMscore(r1, r2, xtm, ytm, xt, xa, ya, queryLen, invmap,
+                                        L_ali, rmsd0, D0_MIN, Lnorm, d0, score_d8, t, u, mem);
+        double TM = detailed_search_standard(r1, r2, xtm, ytm, xt, xa, ya, queryLen,
+                                             invmap, t, u, 40, local_d0_search, true, Lnorm, score_d8, d0, mem);
+        return std::max(TM, TMaln);
     }
 };
 
@@ -386,9 +437,12 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "--has-tmalign") {
         return zerop_print_has_tmalign();
     }
+    if (argc == 2 && std::string(argv[1]) == "--has-rescore3d") {
+        return zerop_print_has_rescore3d();
+    }
     if (argc < 5) {
         std::cerr << "Usage: sw_gotoh_t548 <coords_bin> <feat_bin> <cands_tsv> <dim>"
-                  << " [--aa-weight 0.0] [--rev] [--comp-bias] [--rescore3d]"
+                  << " [--aa-weight 0.0] [--rev] [--comp-bias] [--rescore3d | --rescore3d-legacy]"
                   << " [--cos-shift -20.0] [--gap-open 21.0] [--gap-extend 2.1] [--csls 0.0] [--dump-aln tsv]\n";
         return 1;
     }
@@ -408,10 +462,14 @@ int main(int argc, char** argv) {
         else if (arg == "--rev") doRev = true;
         else if (arg == "--comp-bias") doBias = true;
         else if (arg == "--rescore3d") do3d = true;
+        else if (arg == "--rescore3d-legacy") { do3d = true; g_rescore3d_legacy = true; }
         else if (arg == "--iter2") doIter2 = true;
         else if (arg == "--dump-aln" && a + 1 < argc) dump_aln_path = argv[++a];
         else { std::cerr << "Unknown arg: " << arg << "\n"; return 1; }
     }
+#ifndef ZEROP_WITH_TMALIGN
+    if (do3d && g_rescore3d_legacy) zerop_no_tmalign();
+#endif
     if (!std::isfinite(cos_shift)) {
         std::cerr << "ERROR: --cos-shift must be finite\n";
         return 1;
@@ -422,7 +480,7 @@ int main(int argc, char** argv) {
     }
     if (do3d && !doRev) { std::cerr << "--rescore3d requires --rev (score is fwd-rev)\n"; return 1; }
 
-    // ---- BLOSUM62 log-odds matrix used by the composition bias ----
+    // ---- stock subMatAA (bias matrix) ----
     short subM[21][21];
     double pBack[21];
     build_stock_submat((double)aa_weight, subM, pBack);
@@ -591,7 +649,7 @@ int main(int argc, char** argv) {
                     }
                 }
                 if (csls_alpha > 0.0f) {
-                    // bias/csls are applied inside each direction's profile; replicate on rev.
+                    // stock applies bias/csls inside each direction's profile; replicate on rev.
                     rm.assign(n, 0.0f); cm.assign(m, 0.0f);
                     for (int i = 0; i < n; i++) {
                         float s = 0.0f;

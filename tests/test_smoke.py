@@ -408,14 +408,20 @@ def test_webapp_helpers(tmp_path, monkeypatch):
     wrap1.chmod(0o755)
 
     # 1. Real FastZeroPEngine + FastAPI TestClient on MIT (has_tmalign=0) build:
-    #    /api/info reports has_tmalign=False, and POST /api/search with mode=3d falls back to 1d without SVA
+    #    /api/info reports has_tmalign=False; POST /api/search with mode=3d runs the pure-MIT
+    #    --rescore3d score (TM_ms x lrLDDT) and serves the MIT SVA probabilities.
     eng0 = FastZeroPEngine(db_spec, wrap0, threads=2, vec3d=False, tm_fast1=False)
     assert eng0.has_tmalign is False
+    assert eng0.has_rescore3d is True
+    assert eng0.rescore3d_flag == "--rescore3d"
     app0 = create_app(eng0, ROOT / "webapp" / "static")
     client0 = TestClient(app0)
     info0 = client0.get("/api/info").json()
     assert info0["has_tmalign"] is False
-    assert info0["databases"][0]["has_sva"] is False
+    assert info0["has_rescore3d"] is True
+    assert info0["databases"][0]["has_sva"] is True
+    assert eng0.sva_for(eng0.get_gallery("mini")) is eng0.get_gallery("mini").sva
+    assert eng0.get_gallery("mini").sva.table == "scope_aa14"
     resp0 = client0.post(
         "/api/search",
         files={"file": ("q.pdb.gz", gz_pdb, "application/gzip")},
@@ -423,13 +429,33 @@ def test_webapp_helpers(tmp_path, monkeypatch):
     )
     assert resp0.status_code == 200, resp0.text
     body0 = resp0.json()
-    assert body0["mode"] == "1d"
-    assert body0["scoring_profile"]["sva_applied"] is False
-    assert all("p_fold" not in h for h in body0["hits"])
+    assert body0["mode"] == "3d"
+    assert body0["scoring_profile"]["sva_applied"] is True
+    assert body0["hits"] and all(0.0 <= h["p_fam"] <= h["p_sfam"] <= h["p_fold"] <= 1.0 for h in body0["hits"])
+    # The served probability is the MIT table applied to the MIT score.
+    mit_lut = SVALookup("scope_aa14")
+    for h in body0["hits"]:
+        assert abs(h["p_fold"] - float(mit_lut.predict([h["score"]])["fold_p"][0])) <= 2e-3  # score shown to 0.01
+    # 1D mode never carries probabilities.
+    resp0_1d = client0.post(
+        "/api/search",
+        files={"file": ("q.pdb.gz", gz_pdb, "application/gzip")},
+        data={"db": "mini", "mode": "1d", "top": "2", "exclude_self": "false"},
+    )
+    assert resp0_1d.status_code == 200 and resp0_1d.json()["scoring_profile"]["sva_applied"] is False
+    # MIT --vec3d stays calibrated (max |dp| < 0.005 vs scalar); --tm-fast1 does not change the MIT score.
+    eng0v = FastZeroPEngine(db_spec, wrap0, threads=2, vec3d=True, tm_fast1=True)
+    assert eng0v.sva_for(eng0v.get_gallery("mini")) is eng0v.get_gallery("mini").sva
 
     # 2. Real FastZeroPEngine on TM-enabled (has_tmalign=1) wrapper + CORS preflight with token auth
     eng1 = FastZeroPEngine(db_spec, wrap1, threads=2, vec3d=False, tm_fast1=False)
     assert eng1.has_tmalign is True
+    assert eng1.rescore3d_flag == "--rescore3d-legacy"
+    # Legacy TM-align builds use the legacy tables, and only for the paper scalar 2-pass profile.
+    g1 = eng1.get_gallery("mini")
+    assert eng1.sva_for(g1) is g1.sva_legacy and g1.sva_legacy.table == "scope_aa14_legacy"
+    for vec3d, tm_fast1 in ((True, False), (False, True)):
+        assert FastZeroPEngine(db_spec, wrap1, threads=2, vec3d=vec3d, tm_fast1=tm_fast1).sva_for(g1) is None
     secret = "test-secret-token"
     monkeypatch.setenv("ZEROP_TOKEN_SHA256", hashlib.sha256(secret.encode()).hexdigest())
     monkeypatch.setenv("ZEROP_CORS_ORIGINS", "https://example.github.io")
@@ -574,7 +600,12 @@ def test_webapp_helpers(tmp_path, monkeypatch):
 
 
 def test_no_hardcoded_paths():
-    pat = re.compile(r"/(data|home)/ron\b|^#!\s*~", re.M)   # author paths, tilde shebangs
+    # Author/cluster paths, private repo names, internal host and cluster names, tilde shebangs.
+    # Terms are split so this file never matches a plain-text grep for them.
+    terms = [r"/(data|home)/r" + r"on\b", "/groups/dou" + "dna", "/global/scr" + "atch",
+             "zerop" + "-dev", r"\be" + r"m1\b", r"\bsa" + r"vio\b", r"\blawren" + r"cium\b",
+             r"\bbio" + r"tite\b", "ro" + "nb@", r"^#!\s*~", r"\." + r"lr[0-9]"]
+    pat = re.compile("|".join(terms), re.M | re.I)
     bad = []
     # Scan all git-tracked files when in a git repo (catches .html, .js, .yml, etc. and skips ignored dirs)
     r = subprocess.run(["git", "-C", str(ROOT), "ls-files"], capture_output=True, text=True)
@@ -583,7 +614,8 @@ def test_no_hardcoded_paths():
     else:
         files = [p for p in ROOT.rglob("*") if p.is_file()
                  and not any(part in {"build", "bin", ".git", ".venv"} or part.startswith("build_") for part in p.parts)]
-    text_exts = {".py", ".cpp", ".h", ".inc", ".txt", ".md", ".toml", ".cfg", ".sh", ".html", ".js", ".css", ".yml", ".yaml", ""}
+    text_exts = {".py", ".cpp", ".h", ".cu", ".cuh", ".inc", ".txt", ".md", ".toml", ".cfg", ".sh", ".sbatch",
+                 ".html", ".js", ".css", ".yml", ".yaml", ".json", ".csv", ""}
     for p in files:
         if p.is_file() and (p.suffix.lower() in text_exts or p.name in {"Dockerfile", "Caddyfile", "LICENSE"}):
             if pat.search(p.read_text(errors="replace")):
@@ -593,3 +625,5 @@ def test_no_hardcoded_paths():
 
 def test_version():
     assert zerop.__version__
+    pyproject = (ROOT / "pyproject.toml").read_text()
+    assert re.search(r'^version = "([^"]+)"', pyproject, re.M).group(1) == zerop.__version__

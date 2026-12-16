@@ -5,7 +5,7 @@ roots come from environment variables (see
 `_paths.py`). The method math lives in the `zerop` package. These scripts orchestrate data,
 baselines (Foldseek, DaliLite, LoL-align where noted) and statistics.
 
-**They require the versioned Zenodo data deposit (`zerop_zenodo_v1`, DOI to be inserted upon Zenodo publication)** (feature stores, candidate sets, SCOPe/CATH label manifests, per-query matrices, conformal/SVA tables, and receipts). Unpack the deposit and source its environment helper:
+**They require the paper-v1 reproduction bundle (`zerop_zenodo_v1`)** (feature stores, candidate sets, SCOPe/CATH label manifests, per-query matrices, conformal/SVA tables, and receipts). This bundle is separate from Zenodo record `25293491` (DOI [`10.5281/zenodo.25293491`](https://doi.org/10.5281/zenodo.25293491)), which holds only the compact v2 pre-embedded search databases (`databases.json`) and contains neither `zerop_zenodo_v1` nor `env.sh`. Unpack the bundle and source its environment helper:
 
 ```bash
 source /path/to/zerop_zenodo_v1/env.sh
@@ -30,13 +30,15 @@ The Cas13an driver uses the matching SCOPe40 feature and Stage-1 stores from
 and the historical descriptors, scoring, and SVA tables for their calibrated LoL-align control.
 Other drivers call kernels by their original names under `$ZEROP_DATA/...` (for example
 `speed_v4/sw_fast_0p_mmap_bdw` and `bin/sw_gotoh_t548aln_bdw`). Build the package kernels with
-`-DZEROP_STATIC=ON` and symlink them to those names. The rebuilt
-`sw_fast_0p_mmap` gives byte-identical hits to the paper binary (checked on 64 SCOPe queries ×
-the full SCOPe target, with and without `--rescore3d`). Note that `core/sw_driver.py` pins the
+`-DZEROP_STATIC=ON -DZEROP_WITH_TMALIGN=ON` and symlink them to those names. In current kernels
+`--rescore3d` is the pure-MIT `sw*sqrt(TM_ms*lrLDDT)` score; the paper binaries' `--rescore3d`
+is `--rescore3d-legacy` there. To rerun these drivers on rebuilt kernels, wrap each one so it
+maps `--rescore3d` to `--rescore3d-legacy`. With that flag the rebuilt `sw_fast_0p_mmap` gives
+byte-identical hits to the paper binary (checked on 64 SCOPe queries × the full SCOPe target). Note that `core/sw_driver.py` pins the
 original paper binary's SHA-256 (`SHA_SW` in `core/panel_common.py`), so verifying bundled receipts
 works out of the box while live reruns with a locally rebuilt binary require updating or bypassing
 that SHA pin. Likewise, legacy conformal arms in `core/conformal_c1c2.py` expect
-`tier0_vec512_gallery_*.npz` (not included in the Zenodo deposit), and `conformal_c1c2.py` keeps
+`tier0_vec512_gallery_*.npz` (not included in the `zerop_zenodo_v1` bundle), and `conformal_c1c2.py` keeps
 the frozen paper `ltt_fdr_threshold` implementation (whereas `zerop.calibrate.ltt_fdr_threshold`
 returns `lhat=inf, certified=False` on infeasible grids).
 

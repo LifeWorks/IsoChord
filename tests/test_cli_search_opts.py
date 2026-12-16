@@ -90,35 +90,35 @@ def easy_stub(monkeypatch, tmp_path):
     return SimpleNamespace(qdb=str(root / "q"), tdb=str(root / "t"))
 
 
-@pytest.mark.parametrize("tmalign", [True, False])
-def test_search_to_file_default_argv_parity(monkeypatch, captured_run, tmp_path, tmalign):
+@pytest.mark.parametrize("has3d", [True, False])
+def test_search_to_file_default_argv_parity(monkeypatch, captured_run, tmp_path, has3d):
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(kernels, "has_tmalign", lambda name: tmalign)
+    monkeypatch.setattr(kernels, "has_rescore3d", lambda name: has3d)
     search_mod.search_to_file("qdb", "tdb", "out.tsv")
-    assert captured_run == [("sw_fast_0p_mmap", _base_argv(rescore=tmalign))]
+    assert captured_run == [("sw_fast_0p_mmap", _base_argv(rescore=has3d))]
 
 
 def test_search_to_file_default_threads_argv_parity(monkeypatch, captured_run, tmp_path):
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(kernels, "has_tmalign", lambda name: True)
+    monkeypatch.setattr(kernels, "has_rescore3d", lambda name: True)
     search_mod.search_to_file("qdb", "tdb", "out.tsv", threads=2)
     assert captured_run == [("sw_fast_0p_mmap", _base_argv() + ["--threads", "2"])]
 
 
-@pytest.mark.parametrize("tmalign", [True, False])
-def test_cli_search_default_argv_parity(monkeypatch, captured_run, tmp_path, tmalign):
+@pytest.mark.parametrize("has3d", [True, False])
+def test_cli_search_default_argv_parity(monkeypatch, captured_run, tmp_path, has3d):
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(kernels, "has_tmalign", lambda name: tmalign)
+    monkeypatch.setattr(kernels, "has_rescore3d", lambda name: has3d)
     cli.main(["search", "qdb", "tdb", "-o", "out.tsv"])
-    assert captured_run == [("sw_fast_0p_mmap", _base_argv(rescore=tmalign))]
+    assert captured_run == [("sw_fast_0p_mmap", _base_argv(rescore=has3d))]
 
 
-@pytest.mark.parametrize("tmalign", [True, False])
-def test_cli_easy_search_default_argv_parity(monkeypatch, captured_run, easy_stub, tmp_path, tmalign):
+@pytest.mark.parametrize("has3d", [True, False])
+def test_cli_easy_search_default_argv_parity(monkeypatch, captured_run, easy_stub, tmp_path, has3d):
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(kernels, "has_tmalign", lambda name: tmalign)
+    monkeypatch.setattr(kernels, "has_rescore3d", lambda name: has3d)
     cli.main(["easy-search", "Q", "T", "-o", "out.tsv"])
-    expected = _base_argv(easy_stub.qdb, easy_stub.tdb, "out.tsv", rescore=tmalign)
+    expected = _base_argv(easy_stub.qdb, easy_stub.tdb, "out.tsv", rescore=has3d)
     assert captured_run == [("sw_fast_0p_mmap", expected)]
 
 
@@ -282,9 +282,9 @@ def test_cli_validation_rejections_exit_nonzero_without_traceback(monkeypatch, c
 
 
 @pytest.mark.parametrize("cmd", ["search", "easy-search"])
-def test_cli_gate_auto_rejected_when_tmalign_unavailable(monkeypatch, capsys, tmp_path, cmd):
+def test_cli_gate_auto_rejected_when_rescore3d_unavailable(monkeypatch, capsys, tmp_path, cmd):
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(kernels, "has_tmalign", lambda name: False)
+    monkeypatch.setattr(kernels, "has_rescore3d", lambda name: False)
     with pytest.raises(SystemExit) as excinfo:
         cli.main([*_positional(cmd), "-o", "out.tsv", "--gate-enable", "--gate-thresh", "1", "--rescore3d", "auto"])
     assert excinfo.value.code != 0
@@ -298,7 +298,7 @@ def test_cli_gate_auto_kernel_not_found_is_clean(monkeypatch, capsys, tmp_path, 
     def missing(name):
         raise kernels.KernelNotFound("missing")
 
-    monkeypatch.setattr(kernels, "has_tmalign", missing)
+    monkeypatch.setattr(kernels, "has_rescore3d", missing)
     with pytest.raises(SystemExit) as excinfo:
         cli.main([*_positional(cmd), "-o", "out.tsv", "--gate-enable", "--gate-thresh", "1", "--rescore3d", "auto"])
     assert excinfo.value.code != 0
@@ -311,7 +311,7 @@ def test_cli_gate_auto_kernel_not_found_is_clean(monkeypatch, capsys, tmp_path, 
 @pytest.mark.parametrize("stream", ["stderr", "stdout"])
 def test_called_process_error_direct_exit_cleanly(monkeypatch, capsys, easy_stub, tmp_path, cmd, stream):
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(kernels, "has_tmalign", lambda name: True)
+    monkeypatch.setattr(kernels, "has_rescore3d", lambda name: True)
     msg = "kernel boom\n"
 
     def boom(name, args, **kwargs):
@@ -427,8 +427,8 @@ def test_live_finite_stage1_threshold(tmp_path, mini_assets, cmd):
 @needs_mmap
 @pytest.mark.parametrize("cmd", ["search", "easy-search"])
 def test_live_gate_skip_rev_early_produces_output(tmp_path, mini_assets, cmd):
-    if not kernels.has_tmalign("sw_fast_0p_mmap"):
-        pytest.skip("MIT build without TM-align")
+    if not kernels.has_rescore3d("sw_fast_0p_mmap"):
+        pytest.skip("kernel without --rescore3d")
     out = tmp_path / f"{cmd}_gated.tsv"
     cli.main(_live_cli_args(cmd, mini_assets, out, [
         "--gate-enable", "--gate-mode", "sqrt_minl", "--gate-thresh", "2.0", "--skip-rev-early",
@@ -438,8 +438,8 @@ def test_live_gate_skip_rev_early_produces_output(tmp_path, mini_assets, cmd):
 
 @needs_mmap
 def test_python_search_gate_hits_include_accepted_and_gated_out(tmp_path, mini_assets):
-    if not kernels.has_tmalign("sw_fast_0p_mmap"):
-        pytest.skip("MIT build without TM-align")
+    if not kernels.has_rescore3d("sw_fast_0p_mmap"):
+        pytest.skip("kernel without --rescore3d")
     pre = tmp_path / "pre3d_for_threshold.tsv"
     search_mod.search_to_file(mini_assets.db, mini_assets.db, tmp_path / "base.tsv",
                               topk=5, threads=2, rescore3d=True, dump_pre3d=pre)
@@ -513,7 +513,7 @@ def test_scope64_default_topk_search_to_file_parity(tmp_path):
 
 def test_cli_creates_parent_dirs_for_side_outputs(monkeypatch, captured_run, tmp_path):
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(kernels, "has_tmalign", lambda name: False)
+    monkeypatch.setattr(kernels, "has_rescore3d", lambda name: False)
     pre = tmp_path / "nested_pre" / "sub" / "pre3d.tsv"
     timing = tmp_path / "nested_time" / "timing.json"
     cli.main([

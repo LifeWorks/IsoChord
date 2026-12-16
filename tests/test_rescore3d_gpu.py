@@ -8,7 +8,10 @@ and zstd Mode-B CSR input, and runs the long-length AFDB smoke test.
 
 Environment (no machine-specific defaults; data comes from the Zenodo deposit):
     CUDA_HOME            CUDA toolkit root containing bin/nvcc (default: /usr/local/cuda)
-    ZEROP_CPU_REF        CPU reference binary (default: <repo>/bin/sw_fast_0p_mmap)
+    ZEROP_CPU_REF        CPU reference binary (default: <repo>/bin/sw_fast_0p_mmap); the legacy parity
+                         checks need a -DZEROP_WITH_TMALIGN=ON build. The GPU binary this script compiles
+                         enables the legacy TM-align search (-DZEROP_WITH_TMALIGN=1); default MIT GPU
+                         builds reject --rescore3d-legacy.
     ZEROP_SCOPE_DB       SCOPe40 0p mmap DB prefix (required for the SCOPe parity checks)
     ZEROP_SCOPE_IDS      SCOPe40 domain-id list, one per line (required for the SCOPe checks)
     ZEROP_AFDB_DB        long-length AFDB 0p mmap DB prefix (required unless --skip-afdb)
@@ -68,7 +71,9 @@ def compile_gpu(work: Path) -> dict:
         raise SystemExit(f"nvcc not found at {TC / 'bin' / 'nvcc'}; set CUDA_HOME to your CUDA toolkit root")
     log = work / "build_sm75.log"
     cmd = [
-        TC / "bin" / "nvcc", "-O3", "-std=c++17", "-arch=sm_75",
+        # The paper-v1 legacy score is compiled only with ZEROP_WITH_TMALIGN (TM-align build); this
+        # local integration binary enables it to compare against a TM-align CPU build.
+        TC / "bin" / "nvcc", "-O3", "-std=c++17", "-arch=sm_75", "-DZEROP_WITH_TMALIGN=1",
         f"-I{TC / 'include'}", f"-L{TC / 'lib64'}", "-Xlinker", f"-rpath,{TC / 'lib64'}",
         "-Xcompiler", "-Wall", SRC, "-lcublas", "-o", GPU_BIN,
     ]
@@ -79,7 +84,7 @@ def compile_gpu(work: Path) -> dict:
     warnings = [ln for ln in (p.stdout + p.stderr).splitlines() if "warning" in ln.lower()]
     ptxlog = work / "build_sm90_ptx.log"
     ptx = work / "sw_fast_0p_gpu_sm90.ptx"
-    cmd90 = [TC / "bin" / "nvcc", "-O3", "-std=c++17", "-arch=sm_90", "-ptx", f"-I{TC / 'include'}", SRC, "-o", ptx]
+    cmd90 = [TC / "bin" / "nvcc", "-O3", "-std=c++17", "-arch=sm_90", "-DZEROP_WITH_TMALIGN=1", "-ptx", f"-I{TC / 'include'}", SRC, "-o", ptx]
     p90 = subprocess.run(list(map(str, cmd90)), text=True, capture_output=True)
     ptxlog.write_text(p90.stdout + p90.stderr)
     if p90.returncode != 0:
@@ -205,6 +210,12 @@ def roc5_from_rows(rows, es):
     return np.nanmean(arr, axis=0), len(vals)
 
 
+def cpu_legacy_flag() -> str:
+    """CPU flag for the paper-v1 TM-align score: new binaries need --rescore3d-legacy, old ones use --rescore3d."""
+    p = subprocess.run([str(CPU_BIN), "--has-rescore3d"], text=True, capture_output=True)
+    return "--rescore3d-legacy" if p.returncode == 0 and p.stdout.strip() == "1" else "--rescore3d"
+
+
 def write_qlist(path: Path, names):
     path.write_text("\n".join(names) + "\n")
 
@@ -213,14 +224,16 @@ def scope_parity(work: Path, gpu: int, nquery: int):
     ids = [x.strip() for x in SCOPE_IDS.read_text().splitlines() if x.strip()]
     q64 = ids[:nquery]
     qlist = work / "scope_q64.txt"; write_qlist(qlist, q64)
-    common = ["--topk", "1000", "--max-out", "1000", "--cos-scale", "55", "--cos-shift", "-20", "--aa-weight", "1.4", "--rev", "--comp-bias", "--rescore3d"]
+    # Legacy (paper-v1 TM-align) score on both sides; MIT TM_ms x lrLDDT parity is in test_stage3_irls2_lrlddt.py.
+    common = ["--topk", "1000", "--max-out", "1000", "--cos-scale", "55", "--cos-shift", "-20", "--aa-weight", "1.4", "--rev", "--comp-bias"]
+    cpu3d, gpu3d = [*common, cpu_legacy_flag()], [*common, "--rescore3d-legacy"]
     outs = {}
     cmds = {
-        "cpu_vec_fast": [CPU_BIN, "search", qlist, SCOPE_DB, work / "cpu_vec_fast.tsv", *common, "--vec3d", "--tm-fast1"],
-        "cpu_stock_fast": [CPU_BIN, "search", qlist, SCOPE_DB, work / "cpu_stock_fast.tsv", *common, "--tm-fast1"],
-        "cpu_vec_full": [CPU_BIN, "search", qlist, SCOPE_DB, work / "cpu_vec_full.tsv", *common, "--vec3d"],
-        "gpu_fast": [GPU_BIN, "search", qlist, SCOPE_DB, work / "gpu_fast.tsv", *common, "--tm-fast1", "--exact-stage1", "--gpu", str(gpu)],
-        "gpu_full": [GPU_BIN, "search", qlist, SCOPE_DB, work / "gpu_full.tsv", *common, "--exact-stage1", "--gpu", str(gpu)],
+        "cpu_vec_fast": [CPU_BIN, "search", qlist, SCOPE_DB, work / "cpu_vec_fast.tsv", *cpu3d, "--vec3d", "--tm-fast1"],
+        "cpu_stock_fast": [CPU_BIN, "search", qlist, SCOPE_DB, work / "cpu_stock_fast.tsv", *cpu3d, "--tm-fast1"],
+        "cpu_vec_full": [CPU_BIN, "search", qlist, SCOPE_DB, work / "cpu_vec_full.tsv", *cpu3d, "--vec3d"],
+        "gpu_fast": [GPU_BIN, "search", qlist, SCOPE_DB, work / "gpu_fast.tsv", *gpu3d, "--tm-fast1", "--exact-stage1", "--gpu", str(gpu)],
+        "gpu_full": [GPU_BIN, "search", qlist, SCOPE_DB, work / "gpu_full.tsv", *gpu3d, "--exact-stage1", "--gpu", str(gpu)],
     }
     for name, cmd in cmds.items():
         run(cmd, timeout=7200)
@@ -313,10 +326,10 @@ def make_synthetic_db(work: Path):
     return out
 
 
-def synthetic_tests(work: Path, gpu: int):
+def synthetic_tests(work: Path, gpu: int, mode3d=("--rescore3d-legacy", "--tm-fast1")):
     db = make_synthetic_db(work)
-    out = work / "synthetic.tsv"
-    run([GPU_BIN, "search", db, db, out, "--dense", "--rev", "--rescore3d", "--tm-fast1", "--no-exclude-self", "--max-out", "0", "--batch-q", "4", "--gpu", str(gpu)], timeout=3600)
+    out = work / f"synthetic{mode3d[0]}.tsv"
+    run([GPU_BIN, "search", db, db, out, "--dense", "--rev", *mode3d, "--no-exclude-self", "--max-out", "0", "--batch-q", "4", "--gpu", str(gpu)], timeout=3600)
     rows = read_tsv(out)
     finite = all(math.isfinite(s) and math.isfinite(l) and math.isfinite(m) for q, t, s, l, m in rows)
     mp = {(q, t): (s, l, m) for q, t, s, l, m in rows}
@@ -364,10 +377,10 @@ def modeb_tests(work: Path, gpu: int):
     inp = work / "modeb_input"
     run([GPU_BIN, "search", qlist, SCOPE_DB, "none", "--out-bin", inp, "--topk", "500", "--max-out", "0", "--rev", "--cos-scale", "55", "--cos-shift", "-20", "--aa-weight", "1.4", "--gpu", str(gpu)], timeout=3600)
     ma = work / "modea.tsv"
-    run([GPU_BIN, "search", qlist, SCOPE_DB, ma, "--topk", "500", "--max-out", "0", "--rev", "--rescore3d", "--tm-fast1", "--cos-scale", "55", "--cos-shift", "-20", "--aa-weight", "1.4", "--gpu", str(gpu)], timeout=3600)
+    run([GPU_BIN, "search", qlist, SCOPE_DB, ma, "--topk", "500", "--max-out", "0", "--rev", "--rescore3d-legacy", "--tm-fast1", "--cos-scale", "55", "--cos-shift", "-20", "--aa-weight", "1.4", "--gpu", str(gpu)], timeout=3600)
     out_raw = work / "modeb_raw"
     mbtsv = work / "modeb_raw.tsv"
-    common = [GPU_BIN, "rescore3d", SCOPE_DB, SCOPE_DB, inp, out_raw, "--top-k", "500", "--max-out", "0", "--tm-fast1", "--cos-scale", "55", "--cos-shift", "-20", "--aa-weight", "1.4", "--gpu", str(gpu), "--out-tsv", mbtsv]
+    common = [GPU_BIN, "rescore3d", SCOPE_DB, SCOPE_DB, inp, out_raw, "--top-k", "500", "--max-out", "0", "--legacy", "--tm-fast1", "--cos-scale", "55", "--cos-shift", "-20", "--aa-weight", "1.4", "--gpu", str(gpu), "--out-tsv", mbtsv]
     run(common, timeout=3600)
     # Zstd input: keep compressed siblings and move the raw edge arrays away so the reader must use .zst.
     zin = work / "modeb_zinput"
@@ -377,7 +390,7 @@ def modeb_tests(work: Path, gpu: int):
         raw = str(inp) + ext
         run(["zstd", "-q", "-f", "-o", str(zin) + ext + ".zst", raw], timeout=120)
     out_z = work / "modeb_z"
-    run([GPU_BIN, "rescore3d", SCOPE_DB, SCOPE_DB, zin, out_z, "--top-k", "500", "--max-out", "0", "--tm-fast1", "--cos-scale", "55", "--cos-shift", "-20", "--aa-weight", "1.4", "--gpu", str(gpu)], timeout=3600)
+    run([GPU_BIN, "rescore3d", SCOPE_DB, SCOPE_DB, zin, out_z, "--top-k", "500", "--max-out", "0", "--legacy", "--tm-fast1", "--cos-scale", "55", "--cos-shift", "-20", "--aa-weight", "1.4", "--gpu", str(gpu)], timeout=3600)
     a_rows = read_tsv(ma); b_rows = read_tsv(mbtsv)
     row_exact = a_rows == b_rows
     ar = read_csr(out_raw, True); az = read_csr(out_z, True)
@@ -408,7 +421,7 @@ def afdb_long_test(work: Path, gpu: int):
             best_name = data[st:st + name_len].decode()
     qlist = work / "afdb_long_q.txt"; write_qlist(qlist, [best_name])
     out = work / "afdb_long.tsv"
-    run([GPU_BIN, "search", qlist, AFDB_DB, out, "--topk", "1", "--max-out", "1", "--rev", "--rescore3d", "--tm-fast1", "--no-exclude-self", "--gpu", str(gpu)], timeout=7200)
+    run([GPU_BIN, "search", qlist, AFDB_DB, out, "--topk", "1", "--max-out", "1", "--rev", "--rescore3d-legacy", "--tm-fast1", "--no-exclude-self", "--gpu", str(gpu)], timeout=7200)
     rows = read_tsv(out)
     finite = bool(rows) and all(math.isfinite(x) for r in rows for x in r[2:5])
     return {"longest_name": best_name, "longest_len": best_l, "rows": len(rows), "finite": finite, "first_row": rows[0] if rows else None}
@@ -452,6 +465,8 @@ def main():
     print(json.dumps({"scope_parity": result["scope_parity"]}, indent=2))
     result["synthetic"] = synthetic_tests(work, gpu)
     print(json.dumps({"synthetic": result["synthetic"]}, indent=2))
+    result["synthetic_mit"] = synthetic_tests(work, gpu, ("--rescore3d",))
+    print(json.dumps({"synthetic_mit": result["synthetic_mit"]}, indent=2))
     result["modeb"] = modeb_tests(work, gpu)
     print(json.dumps({"modeb": result["modeb"]}, indent=2))
     if not args.skip_afdb:
@@ -474,9 +489,10 @@ def main():
     if not (m_vec["lddt_mae"] <= 1e-6 and m_vec["lddt_max"] <= 5e-4): failures.append("LDDT vec parity")
     if not (m_vec["tm_mae"] <= 5e-4): failures.append("TM MAE parity")
     if "roc5" in sp and not (sp["roc5"]["max_abs_delta"] <= 0.001): failures.append("ROC5 delta")
-    sy = result["synthetic"]
-    for key in ("all_finite", "shifted10k_invariant", "mirror_tm_lt_1", "tiny_exact_zero", "tiny_k3_finite", "nonpositive_exact_zero", "degenerate_finite", "long_present_finite"):
-        if not sy.get(key): failures.append(f"synthetic {key}")
+    for sk in ("synthetic", "synthetic_mit"):
+        sy = result[sk]
+        for key in ("all_finite", "shifted10k_invariant", "mirror_tm_lt_1", "tiny_exact_zero", "tiny_k3_finite", "nonpositive_exact_zero", "degenerate_finite", "long_present_finite"):
+            if not sy.get(key): failures.append(f"{sk} {key}")
     mb = result["modeb"]
     for key in ("modea_modeb_tsv_exact", "raw_zstd_arrays_exact", "manifest_ok"):
         if not mb.get(key): failures.append(f"modeb {key}")

@@ -212,8 +212,8 @@ def test_stage1_threshold_gate_skip_parity_and_pre3d_s1(tmp_path, mini_db):
         assert len(c) == 8
         assert math.isfinite(float(c[7]))
 
-    if not kernels.has_tmalign():
-        pytest.skip("MIT build without TM-align")
+    if not kernels.has_rescore3d():
+        pytest.skip("kernel without --rescore3d")
     outs = []
     for skip in (False, True):
         out = tmp_path / f"gate_{skip}.tsv"

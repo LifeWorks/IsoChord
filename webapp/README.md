@@ -3,14 +3,14 @@
 Portable, CPU-only, public protein structure search server powered by `sw_fast_0p_mmap` (`fp16` Stage-1 512D, `int8` gallery descriptors, `int16` striped SW, AVX2+FMA+F16C, zero RAM preload of gallery coordinates).
 
 ## Features
-- **Fast interactive latency:** Powered by `sw_fast_0p_mmap` (uncapped conformal Stage-1 admission, tracebacks only for displayed hits). By default (`ZEROP_VEC3D=0, ZEROP_TM_FAST1=0`), the server runs the paper's exact scalar 2-pass 3D TM+LDDT rescoring profile so Simplified Venn-Abers (`SVA`) probabilities match published calibration tables (~22.8 ms/query warm batch mean on 16 Xeon Silver 4210 threads in paper Supplementary Table S8b). An opt-in vectorized 3D profile (`ZEROP_VEC3D=1`) accelerates single-query 3D rescoring (~38 ms on 8 threads to ~104 ms on 2 threads kernel time; SVA probabilities are automatically omitted unless running the validated scalar 2-pass profile).
+- **Fast interactive latency:** Powered by `sw_fast_0p_mmap` (conformal Stage-1 admission, tracebacks for displayed hits). Pure-MIT builds (no TM-align) run the MIT 3D score `sw * sqrt(TM_ms * lrLDDT)` (`--rescore3d`) and serve Simplified Venn-Abers (`SVA`) probabilities from the MIT tables, with or without `ZEROP_VEC3D=1` (scalar vs vectorized probabilities differ by at most 0.0032; `ZEROP_TM_FAST1` does not affect the MIT score). TM-align builds run the paper's scalar 2-pass TM+LDDT score (`--rescore3d-legacy`, ~22.8 ms/query warm batch mean on 16 Xeon Silver 4210 threads in paper Supplementary Table S8b) with the legacy SVA tables; there, probabilities are omitted under `ZEROP_VEC3D=1` or `ZEROP_TM_FAST1=1`. The vectorized 3D profile (`ZEROP_VEC3D=1`) accelerates single-query 3D rescoring (~38 ms on 8 threads to ~104 ms on 2 threads kernel time).
 - **Multi-database support:** Supports SCOPe40 (11,202 domains, 152 MB), CATH S40 (30,744 domains, 374 MB), and larger `mmap` galleries (such as AFDB-SwissProt v6) via `databases.json`.
 - **Public + hardened:** Open public API by default (optional `ZEROP_TOKEN_SHA256`), outermost CORS middleware (`ZEROP_CORS_ORIGINS=*`, supporting `OPTIONS` preflights on token-protected deployments), streaming HTTP request body limits (`22 MB` search/chains, `44 MB` align), bounded admission control before decompression/parsing/featurization, chain length cap (`ZEROP_MAX_RESIDUES`, default 2,500 for 2 GiB deployments), and per-IP sliding-window rate limiting (`ZEROP_RATE_LIMIT_RPM`, default 30/min; defaults to direct peer IP `ZEROP_TRUST_PROXY=0`, with rightmost `X-Forwarded-For` enabled only when `ZEROP_TRUST_PROXY=1` behind a trusted reverse proxy).
 - **Inputs:** One box for a PDB or AlphaFold ID, or a file upload (`.pdb`, `.ent`, `.cif`, `.mmcif`, and `.gz` compressed files). The ID box auto-detects:
   - RCSB PDB IDs with an optional chain: `5XWY`, `5xwy`, `6E9E:A`, `6E9E_A`, `6E9E A` (mmCIF download with PDB-format fallback; multi-chain entries show a chain picker that defaults to the first protein chain).
   - UniProt / AlphaFold DB accessions: `A0A7C5SD50`, `P02185`, `AF-A0A7C5SD50-F1`, `AF-A0A7C5SD50-F1-model_v4` (resolved through the EBI prediction API, with v6/v4 file fallback).
 - **Conformal recall control instead of a fixed hit count:** Stage 1 admits every domain whose whole-chain cosine passes the paper's conformal risk-control cutoff (Boger & Doudna 2026, Supplementary Table S4c; e.g. λ = 0.640 for SCOPe40 Fold at α = 0.10, λ = 0.636 for CATH S40 Topology). In expectation this drops at most α of true same-fold (same-topology) relatives. The UI offers α = 0.10 (90% recall, default) and α = 0.20 (80% recall). All admitted domains are aligned and 3D-rescored, and the table lists those with calibrated P(Fold) / P(Topology) ≥ 0.50, best first, up to 200 rows. If fewer than 50 reach 0.50, the next best conformal candidates ("borderline", `high_confidence: false`) fill the list to 50 rows below a divider; if none reach 0.50, the top 50 conformal candidates are shown with a banner. Stage 1 always runs at the wider α = 0.10 cutoff and both hit lists are derived from that one run, so switching **Standard (90%)** ↔ **Focused (80%)** in the browser needs no new search; finished searches are also kept in a 32-entry LRU cache (`ZEROP_SEARCH_CACHE_SIZE`). The cutoffs are in `webapp/engine.py` (`CONFORMAL_STAGE1_LAMBDA`).
-- **Calibrated probabilities:** Reports SVA Fold / Superfamily (SCOPe40) or Topology / Homology (CATH S40) probabilities when running the default validated scalar 2-pass 3D profile.
+- **Calibrated probabilities:** Reports SVA Fold / Superfamily (SCOPe40) or Topology / Homology (CATH S40) probabilities from the table fit on the server's 3D score (MIT tables on pure-MIT builds, legacy tables on TM-align builds; `/api/info` `has_sva`).
 
 ## HTTP API
 
@@ -28,8 +28,10 @@ The older `pdb_id`, `af_id`, `sid` (gallery domain), `top`, and `topk` fields ar
 # 1. Install zerop and web server dependencies
 pip install -e . -r webapp/requirements.txt
 
-# 2. Build sw_fast_0p_mmap (includes built-in MIT 3D TM+lDDT rescoring)
-cmake -S . -B build
+# 2. Build sw_fast_0p_mmap (pure-MIT build with MIT 3D rescoring; the release default)
+cmake -S . -B build -DZEROP_WITH_TMALIGN=OFF
+# Optional GPL-3.0 legacy build for --rescore3d-legacy (paper-v1 TM-align score):
+#   cmake -S . -B build -DZEROP_WITH_TMALIGN=ON -DFOLDSEEK_SRC_DIR=/path/to/foldseek
 cmake --build build --target sw_fast_0p_mmap -j   # writes ./bin/sw_fast_0p_mmap
 
 # 3. Generate databases.json pointing at your SCOPe40 + CATH S40 mmap DBs

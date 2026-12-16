@@ -435,8 +435,8 @@ def run_eval2(threads=16):
     lam_z_20 = float(level_fnr_crc(Z_mono_sc, pos_fold_sc, alpha=0.20, cluster_ids_cal=q_folds_sc)["lambda_"])
 
     Z_cas = {e["name"]: tier0_vec_from_upoly(e["u_poly"], e["seg"]) for e in entities}
-    lut_sw_aa14 = SVALookup("scope_aa14")
-    lut_sw_aa00 = SVALookup("scope_aa00")
+    lut_sw_aa14 = SVALookup("scope_aa14_legacy")
+    lut_sw_aa00 = SVALookup("scope_aa00_legacy")
     lut_lol_aa14 = LegacySVALookup("scope_q1000", "0p_vc_clean55_lol_md1_aa14")
 
     tier0_and_sva_per_pair = {}

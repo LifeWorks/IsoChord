@@ -68,6 +68,16 @@ def _probe_tmalign(exe_str: str, mtime_ns: int, size: int, name: str) -> bool:
 
 
 @functools.lru_cache(maxsize=64)
+def _probe_rescore3d(exe_str: str, mtime_ns: int, size: int, name: str) -> bool:
+    r = subprocess.run([exe_str, "--has-rescore3d"], capture_output=True, text=True)
+    out = (r.stdout or "").strip()
+    if r.returncode == 0 and out in ("0", "1"):
+        return out == "1"
+    # Older binaries without the probe: --rescore3d needed TM-align.
+    return _probe_tmalign(exe_str, mtime_ns, size, name)
+
+
+@functools.lru_cache(maxsize=64)
 def _probe_vnni256(exe_str: str, mtime_ns: int, size: int) -> bool:
     r = subprocess.run([exe_str, "--has-vnni256"], capture_output=True, text=True)
     out = (r.stdout or "").strip()
@@ -90,7 +100,10 @@ def has_vnni256(name: str = "sw_fast_0p_mmap") -> bool:
 
 
 def has_tmalign(name: str = "sw_fast_0p_mmap") -> bool:
-    """True if the kernel was built with TM-align (accepts --rescore3d)."""
+    """True if the kernel was built with Foldseek TM-align (accepts --rescore3d-legacy).
+
+    This is only needed for the paper-v1 legacy 3D score; see :func:`has_rescore3d`.
+    """
     if name == "cplx_lddt_rescore":
         return False
     if name not in _SW_KERNELS:
@@ -98,3 +111,19 @@ def has_tmalign(name: str = "sw_fast_0p_mmap") -> bool:
     exe = find_kernel(name).resolve()
     st = exe.stat()
     return _probe_tmalign(str(exe), st.st_mtime_ns, st.st_size, name)
+
+
+def has_rescore3d(name: str = "sw_fast_0p_mmap") -> bool:
+    """True if the kernel accepts --rescore3d.
+
+    Current kernels always do: the default 3D score sw * sqrt(TM_ms * lrLDDT) is pure MIT
+    and needs no TM-align. Older binaries without the ``--has-rescore3d`` probe fall back to
+    :func:`has_tmalign`.
+    """
+    if name == "cplx_lddt_rescore":
+        return False
+    if name not in _SW_KERNELS:
+        raise ValueError(f"unknown kernel {name!r}")
+    exe = find_kernel(name).resolve()
+    st = exe.stat()
+    return _probe_rescore3d(str(exe), st.st_mtime_ns, st.st_size, name)

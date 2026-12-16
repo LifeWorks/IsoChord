@@ -5,7 +5,7 @@
 # Build from the repo root:
 #   1. Stage SCOPe40 + CATH S40 mmap DBs (~530 MB total):
 #        python webapp/build_meta.py --dbs-dir /path/to/0p_dbs --copy-dbs --out-dir webapp/data_docker
-#   2. Build container (full MIT 3D TM+lDDT rescoring is built in by default):
+#   2. Build container (pure-MIT build: -DZEROP_WITH_TMALIGN=OFF; MIT TM_ms x lrLDDT 3D rescoring is built in):
 #        docker build -f webapp/Dockerfile -t zerop-web .
 #   3. Run locally:
 #        docker run --rm -p 8080:8080 zerop-web
@@ -20,10 +20,14 @@ WORKDIR /src
 COPY CMakeLists.txt /src/CMakeLists.txt
 COPY cpp /src/cpp
 
-RUN cmake -S /src -B /src/build_out \
+# Release images are MIT-only: never link the optional GPL-3.0 Foldseek TM-align, even if a
+# Foldseek checkout happens to be present in the build context. tests/ is not copied (see
+# .dockerignore), so CTest targets are disabled.
+RUN cmake -S /src -B /src/build_out -DZEROP_WITH_TMALIGN=OFF -DZEROP_WITH_CUDA=OFF -DBUILD_TESTING=OFF \
     && cmake --build /src/build_out --target sw_fast_0p_mmap -j \
     && /src/bin/sw_fast_0p_mmap --self-test \
-    && /src/bin/sw_fast_0p_mmap --has-tmalign
+    && test "$(/src/bin/sw_fast_0p_mmap --has-tmalign)" = "0" \
+    && test "$(/src/bin/sw_fast_0p_mmap --has-rescore3d)" = "1"
 
 FROM python:3.12-slim
 

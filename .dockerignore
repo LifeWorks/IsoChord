@@ -14,3 +14,10 @@ webapp/data_local/
 **/.env.*
 PACKAGING_NOTES.md
 *.log
+# Internal notes, receipts and reports never belong in an image
+*_REPORT.md
+receipts/
+deploy/
+.claude/
+*.receipt.json
+*.attempt.tmp

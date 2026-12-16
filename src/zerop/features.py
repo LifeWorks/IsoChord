@@ -61,7 +61,8 @@ def virtual_centers(bb, seg=None):
     return vc
 
 
-def partner_invariants(bb, seg, excl: int = 1):
+def partner_invariants(bb, seg, excl: int = 1, *, pae=None, pae_max: float = 10.0,
+                       partner_conf=None, min_partner_conf: float = 0.0):
     """Per-partner invariants.
 
     Returns (raw (L, K, 10) float64, w (L, K) float64, valid (L,) bool).
@@ -89,8 +90,26 @@ def partner_invariants(bb, seg, excl: int = 1):
         fallback = np.broadcast_to(inside[None], (L, L)).copy()
         np.fill_diagonal(fallback, False)
         good[no_good] = fallback[no_good]
+    if pae is not None or (partner_conf is not None and min_partner_conf > 0.0):
+        eligible = good.copy()
+        if pae is not None:
+            pae = np.asarray(pae, dtype=np.float32)
+            if pae.shape != (L, L):
+                raise ValueError(f"pae shape {pae.shape} does not match backbone length {L}")
+            sym_pae = 0.5 * (pae.astype(np.float64) + pae.astype(np.float64).T)
+            eligible &= np.isfinite(sym_pae) & (sym_pae <= float(pae_max))
+        if partner_conf is not None and min_partner_conf > 0.0:
+            pc = np.asarray(partner_conf, dtype=np.float32)
+            if pc.shape != (L,):
+                raise ValueError(f"partner_conf shape {pc.shape} does not match backbone length {L}")
+            eligible &= (pc >= float(min_partner_conf))[None, :]
+        no_eligible = ~eligible.any(1)
+        if no_eligible.any():
+            eligible[no_eligible] = good[no_eligible]
+        good = eligible
     vd[~good] = np.inf
-    j = np.argsort(vd, axis=1)[:, :K]
+    # Distance ties resolve in residue order, including ties at the K cutoff.
+    j = np.argsort(vd, axis=1, kind="stable")[:, :K]
     jd = np.take_along_axis(vd, j, 1)
 
     safej = np.clip(j, 1, L - 2)
@@ -161,12 +180,13 @@ def _l2n(X):
     return X / np.maximum(np.linalg.norm(X, axis=-1, keepdims=True), 1e-8)
 
 
-def featurize(bb, seg) -> np.ndarray:
+def featurize(bb, seg, *, pae=None, pae_max: float = 10.0, partner_conf=None, min_partner_conf: float = 0.0) -> np.ndarray:
     """Compute (L, 55) float32 unit descriptors using the CA slot of an (L, 3, 3) backbone."""
     bb = np.asarray(bb, dtype=np.float32).astype(np.float64)   # gallery coordinates were float32
     seg = np.asarray(seg, dtype=np.int32)
     L = len(bb)
-    raw, w, valid = partner_invariants(bb, seg)
+    raw, w, valid = partner_invariants(bb, seg, pae=pae, pae_max=pae_max,
+                                       partner_conf=partner_conf, min_partner_conf=min_partner_conf)
     p_bar = (w[:, :, None] * raw).sum(1)
     p_rc = (w[:, :, None] * (raw[:, :, OFF_LP] * raw[:, :, OFF_CP])).sum(1)
     mu, sd = polymer_null_moments(L)
@@ -181,6 +201,8 @@ def featurize(bb, seg) -> np.ndarray:
     return out
 
 
-def featurize_backbone(b) -> np.ndarray:
+def featurize_backbone(b, *, pae=None, pae_max: float = 10.0, partner_conf=None,
+                       min_partner_conf: float = 0.0) -> np.ndarray:
     """Convenience wrapper for :class:`zerop.structure.Backbone`."""
-    return featurize(b.bb, b.seg)
+    return featurize(b.bb, b.seg, pae=pae, pae_max=pae_max,
+                     partner_conf=partner_conf, min_partner_conf=min_partner_conf)

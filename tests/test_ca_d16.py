@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -11,6 +12,7 @@ import pytest
 
 from zerop import kernels
 from zerop.io import Entry
+from zerop.lolalign import MmapDbReader
 from zerop.search import createdb, featurize_files, search
 from webapp.engine import MmapGallery
 
@@ -164,3 +166,94 @@ def test_createdb_removes_stale_ca_d16(tmp_path):
     createdb(ents, prefix)
     assert not stale.exists()
     assert _sidecar(prefix, ".ca").exists()
+
+
+@needs_kernels
+def test_version_2_segment_bitmap_and_python_readers(tmp_path):
+    entries = featurize_files(PDBS[:1], workers=1)
+    entry = entries[0]
+    db = createdb(entries, tmp_path / "segmented")
+    segments = np.ones(len(entry.seq), dtype="<i4")
+    break_at = len(segments) // 2
+    segments[break_at:] = 2
+    segments.tofile(_sidecar(db, ".seg_i32"))
+    kernels.run("sw_fast_0p_mmap", ["compressca", db, "--verify"])
+    ca_d16 = _sidecar(db, ".ca_d16")
+    raw = ca_d16.read_bytes()
+    assert struct.unpack_from("<I", raw, 8)[0] == 2
+    assert raw[-((len(segments) + 7) // 8):][break_at // 8] == 1 << (break_at % 8)
+    py_out = tmp_path / "segmented_python.ca_d16"
+    subprocess.run([sys.executable, str(SCRIPT), str(db), str(py_out), "--verify"], check=True)
+    assert py_out.read_bytes() == raw
+    _sidecar(db, ".ca").unlink()
+
+    spec = dict(id="segmented", label="segmented", kind="generic", prefix=str(db))
+    gallery = MmapGallery(spec)
+    with MmapDbReader(db) as reader:
+        for result in (gallery.get_seq_ca(entry.name), reader.get_seq_ca(entry.name)):
+            seq, ca = result
+            assert seq == entry.seq
+            np.testing.assert_array_equal(ca.view(np.uint32), entry.ca.astype(np.float32).view(np.uint32))
+
+    truncated = createdb(entries, tmp_path / "truncated")
+    _sidecar(truncated, ".ca_d16").write_bytes(raw[:-1])
+    with pytest.raises(ValueError, match="Truncated 0PCAD16"):
+        MmapGallery(dict(spec, prefix=str(truncated)))
+    with pytest.raises(ValueError, match="Truncated 0PCAD16"):
+        MmapDbReader(truncated)
+
+
+@needs_kernels
+@pytest.mark.parametrize("sidecar", [".meta", ".aa", ".ca", ".feat_u8", ".rscale_f32", ".conf_u8", ".seg_i32",
+                                     ".tier0_fp16"])
+def test_compressca_kernel_rejects_output_over_db_sidecar(tmp_path, sidecar):
+    db = createdb(featurize_files(PDBS[:1], workers=1), tmp_path / "alias")
+    target = _sidecar(db, sidecar)
+    before = target.read_bytes() if target.exists() else None
+    r = kernels.run("sw_fast_0p_mmap", ["compressca", db, target, "--verify"], check=False)
+    assert r.returncode != 0 and "would overwrite the DB sidecar" in r.stderr, r.stderr
+    assert (target.read_bytes() if target.exists() else None) == before
+    assert not _sidecar(db, ".ca_d16").exists()
+
+
+@needs_kernels
+def test_compressca_kernel_rejects_symlinked_output_alias(tmp_path):
+    db = createdb(featurize_files(PDBS[:1], workers=1), tmp_path / "alias")
+    link = tmp_path / "elsewhere.ca_d16"
+    link.symlink_to(_sidecar(db, ".meta"))
+    before = _sidecar(db, ".meta").read_bytes()
+    r = kernels.run("sw_fast_0p_mmap", ["compressca", db, link, "--verify"], check=False)
+    assert r.returncode != 0 and "would overwrite the DB sidecar" in r.stderr, r.stderr
+    assert _sidecar(db, ".meta").read_bytes() == before
+
+
+def _zerop_cli(*args):
+    return subprocess.run([sys.executable, "-m", "zerop.cli", *map(str, args)], capture_output=True, text=True,
+                          cwd=ROOT, env={**__import__("os").environ, "PYTHONPATH": str(ROOT / "src")})
+
+
+@needs_kernels
+def test_cli_compressca_rejects_delete_ca_with_no_verify(tmp_path):
+    db = createdb(featurize_files(PDBS[:1], workers=1), tmp_path / "nv")
+    r = _zerop_cli("compressca", db, "--delete-ca", "--no-verify")
+    assert r.returncode != 0 and "--delete-ca requires the verified round trip" in r.stderr, r.stderr
+    assert _sidecar(db, ".ca").exists() and not _sidecar(db, ".ca_d16").exists()
+
+
+@needs_kernels
+@pytest.mark.parametrize("sidecar", [".meta", ".aa", ".ca", ".conf_u8", ".tier0_fp16"])
+def test_cli_compressca_rejects_output_over_db_sidecar(tmp_path, sidecar):
+    db = createdb(featurize_files(PDBS[:1], workers=1), tmp_path / "cli_alias")
+    target = _sidecar(db, sidecar)
+    before = target.read_bytes() if target.exists() else None
+    r = _zerop_cli("compressca", db, "-o", target)
+    assert r.returncode != 0 and "would overwrite the DB sidecar" in r.stderr, r.stderr
+    assert (target.read_bytes() if target.exists() else None) == before
+
+
+@needs_kernels
+def test_cli_compressca_default_delete_ca_still_works(tmp_path):
+    db = createdb(featurize_files(PDBS[:1], workers=1), tmp_path / "ok")
+    r = _zerop_cli("compressca", db, "--delete-ca")
+    assert r.returncode == 0, r.stderr
+    assert _sidecar(db, ".ca_d16").exists() and not _sidecar(db, ".ca").exists()

@@ -167,10 +167,10 @@ def hits_tsv(tmp_path):
 
 
 def test_stage2_crc_exact_values_and_conservative_grid():
-    lookup = Stage2CRCLookup()
+    lookup = Stage2CRCLookup(mode="legacy")
     assert lookup.threshold(0.12) == {
         "threshold": 66.3925, "alpha_requested": 0.12, "alpha_certified": 0.10,
-        "level": "sfam_excl", "table": "scope_aa14", "cal_cfnr": 0.0881, "crc_upper": 0.0983,
+        "level": "sfam_excl", "table": "scope_aa14_legacy", "cal_cfnr": 0.0881, "crc_upper": 0.0983,
         "mean_k_cal": 613.11, "median_k_cal": 565.0, "n_clusters": 89, "n_eligible_queries": 999,
     }
     assert lookup.threshold(0.25)["alpha_certified"] == 0.25
@@ -183,8 +183,8 @@ def test_stage2_crc_exact_values_and_conservative_grid():
 @pytest.mark.parametrize("table", CRC_TABLES)
 @pytest.mark.parametrize("level", CRC_LEVELS)
 def test_stage2_crc_uses_all_packaged_tables_and_levels(table, level):
-    assert CRC_TABLES == tuple(SVA_TABLES)
-    lookup = Stage2CRCLookup(table)
+    assert set(CRC_TABLES) == {name for name in SVA_TABLES if name.endswith("_legacy")}
+    lookup = Stage2CRCLookup(table, mode="legacy")
     low = lookup.threshold(0.35, level)
     high = lookup.threshold(0.50, level)
     assert low["table"] == table and low["level"] == level
@@ -199,25 +199,25 @@ def test_stage2_crc_uses_all_packaged_tables_and_levels(table, level):
     ("top", "fold"), ("topology", "fold"), ("hom_excl", "sfam_excl"), ("top_excl", "fold_excl"),
 ])
 def test_stage2_crc_level_aliases(alias, level):
-    lookup = Stage2CRCLookup()
+    lookup = Stage2CRCLookup(mode="legacy")
     assert lookup.threshold(0.30, alias) == lookup.threshold(0.30, level)
 
 
 @pytest.mark.parametrize("alpha", [0.0, -0.1, 1.0, float("nan"), float("inf"), -float("inf")])
 def test_stage2_crc_rejects_invalid_alpha(alpha):
     with pytest.raises(ValueError, match=r"FNR alpha must be finite and in \(0, 1\)"):
-        Stage2CRCLookup().threshold(alpha)
+        Stage2CRCLookup(mode="legacy").threshold(alpha)
 
 
 def test_stage2_crc_rejects_uncertifiable_grid_requests():
-    lookup = Stage2CRCLookup()
+    lookup = Stage2CRCLookup(mode="legacy")
     with pytest.raises(ValueError, match=r"fold_excl.*min_achievable_crc_bound=0.1187.*alpha >= 0.15"):
         lookup.threshold(0.10, "fold_excl")
     # A request can exceed the minimum bound and still lack a certified grid point.
     with pytest.raises(ValueError, match=r"fold_excl.*alpha >= 0.15"):
         lookup.threshold(0.14, "fold_excl")
     with pytest.raises(ValueError, match="Unknown calibration table"):
-        Stage2CRCLookup("unknown")
+        Stage2CRCLookup("unknown", mode="legacy")
     with pytest.raises(ValueError, match="Unknown CRC level"):
         lookup.threshold(0.30, "family")
 
@@ -243,8 +243,8 @@ def test_shortlist_default_top_and_all_select_unique_hits_per_query():
 def test_shortlist_fnr_includes_cutoff_ties_and_uses_certified_grid():
     hits = [Hit("q", "above", 70.0, 0.5, 0.5), Hit("q", "tie", 66.3925, 0.5, 0.5),
             Hit("q", "below", 66.3924, 0.5, 0.5)]
-    assert select_lolalign_shortlist(hits, fnr=0.12) == hits[:2]
-    assert select_lolalign_shortlist(hits, fnr=0.12, cal_table="cath_aa14") == []
+    assert select_lolalign_shortlist(hits, score_mode="legacy", fnr=0.12) == hits[:2]
+    assert select_lolalign_shortlist(hits, score_mode="legacy", fnr=0.12, cal_table="cath_aa14_legacy") == []
 
 
 @pytest.mark.parametrize("level,key", [
@@ -292,10 +292,10 @@ def test_shortlist_rejects_invalid_options(options, message):
 def test_shortlist_checks_each_hit_for_both_rescore_columns():
     hits = [Hit("q", "a", 300, 0.0, 0.0), Hit("q", "b", 1, 0.0)]
     with pytest.raises(ValueError, match="--rescore3d on"):
-        select_lolalign_shortlist(hits, fnr=0.20, max_k=1)
+        select_lolalign_shortlist(hits, score_mode="legacy", fnr=0.20, max_k=1)
     with pytest.raises(ValueError, match="finite lDDT and TM"):
-        select_lolalign_shortlist([Hit("q", "a", 300, float("nan"), 0.5)], fnr=0.20)
-    assert select_lolalign_shortlist(hits, fnr=0.20, max_k=1, force_cal=True) == hits[:1]
+        select_lolalign_shortlist([Hit("q", "a", 300, float("nan"), 0.5)], score_mode="legacy", fnr=0.20)
+    assert select_lolalign_shortlist(hits, score_mode="legacy", fnr=0.20, max_k=1, force_cal=True) == hits[:1]
 
 
 def test_shortlist_library_defaults_match_cli_and_accept_aa_weight():
@@ -307,13 +307,13 @@ def test_shortlist_library_defaults_match_cli_and_accept_aa_weight():
     assert select_lolalign_shortlist(hits, min_prob=mid) == select_lolalign_shortlist(hits, min_prob=mid, level="fold")
     assert select_lolalign_shortlist(hits, min_prob=mid, level=None) == hits[:1]
     # aa_weight=0.0 routes to scope_aa00 rather than scope_aa14.
-    cut_aa14 = Stage2CRCLookup("scope_aa14").threshold(0.20, "sfam_excl")["threshold"]
-    cut_aa00 = Stage2CRCLookup("scope_aa00").threshold(0.20, "sfam_excl")["threshold"]
+    cut_aa14 = Stage2CRCLookup("scope_aa14_legacy", mode="legacy").threshold(0.20, "sfam_excl")["threshold"]
+    cut_aa00 = Stage2CRCLookup("scope_aa00_legacy", mode="legacy").threshold(0.20, "sfam_excl")["threshold"]
     assert cut_aa00 < cut_aa14
     mid_score = 0.5 * (cut_aa00 + cut_aa14)
     mid_hit = [Hit("q", "mid", mid_score, 0.5, 0.5)]
-    assert select_lolalign_shortlist(mid_hit, fnr=0.20, aa_weight=0.0) == mid_hit
-    assert select_lolalign_shortlist(mid_hit, fnr=0.20, aa_weight=K.AA_WEIGHT) == []
+    assert select_lolalign_shortlist(mid_hit, score_mode="legacy", fnr=0.20, aa_weight=0.0) == mid_hit
+    assert select_lolalign_shortlist(mid_hit, score_mode="legacy", fnr=0.20, aa_weight=K.AA_WEIGHT) == []
 
 
 def test_foldseek_discovery(mock_foldseek, monkeypatch, tmp_path):
@@ -400,9 +400,9 @@ def test_cli_cutoff_validation_precedes_backend_discovery(command, flags, messag
 
     monkeypatch.setattr(cli, "resolve_backend", unexpected)
     if command == "lolalign":
-        argv = [command, "hits.tsv", "-o", "out.tsv", "--query-db", "q"]
+        argv = [command, "hits.tsv", "-o", "out.tsv", "--query-db", "q", "--score-mode", "legacy"]
     else:
-        argv = [command, "q", "t", "--lolalign"]
+        argv = [command, "q", "t", "--lolalign", "--rescore3d", "legacy"]
         flags = ["--lolalign-" + flag[2:] if flag.startswith("--") else flag for flag in flags]
     with pytest.raises(SystemExit) as exit_info:
         cli.main([*argv, *flags])
@@ -410,21 +410,38 @@ def test_cli_cutoff_validation_precedes_backend_discovery(command, flags, messag
     assert message in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("flag,value", [("--lolalign-fnr", "0.20"), ("--lolalign-min-prob", "0.25")])
-def test_search_calibration_requires_rescore3d_unless_forced(flag, value, monkeypatch, mock_foldseek, capsys):
-    runs = []
-    monkeypatch.setattr(cli, "cmd_search", runs.append)
-    argv = ["search", "q", "t", "--lolalign", flag, value, "--rescore3d", "off"]
+@pytest.mark.parametrize("rescore", ["auto", "on", "off"])
+@pytest.mark.parametrize("force", [False, True])
+def test_search_crc_rejects_other_score_modes(rescore, force, capsys):
+    argv = ["search", "q", "t", "--lolalign", "--lolalign-fnr", "0.20", "--rescore3d", rescore]
+    if force:
+        argv.append("--lolalign-force-cal")
     with pytest.raises(SystemExit) as exit_info:
         cli.main(argv)
+    assert exit_info.value.code == 2
+    assert "requires --rescore3d legacy" in capsys.readouterr().err
+
+
+def test_crc_rejects_mit_mode_even_with_an_explicit_legacy_table():
+    with pytest.raises(ValueError, match="MIT scores need a CRC refit"):
+        Stage2CRCLookup("scope_aa14_legacy", mode="mit")
+    with pytest.raises(ValueError, match="MIT scores need a CRC refit"):
+        select_lolalign_shortlist([], fnr=0.20, force_cal=True, cal_table="scope_aa14_legacy")
+
+
+def test_search_sva_requires_rescore3d_unless_forced(monkeypatch, mock_foldseek, capsys):
+    runs = []
+    monkeypatch.setattr(cli, "cmd_search", runs.append)
+    argv = ["search", "q", "t", "--lolalign", "--lolalign-min-prob", "0.25"]
+    with pytest.raises(SystemExit) as exit_info:
+        cli.main([*argv, "--rescore3d", "off"])
     assert exit_info.value.code == 2 and not runs
     assert "requires --rescore3d on or --lolalign-force-cal" in capsys.readouterr().err
-    cli.main([*argv, "--lolalign-force-cal"])
+    cli.main([*argv, "--rescore3d", "off", "--lolalign-force-cal"])
     assert runs[0].lolalign_options["force_cal"] is True
-    # --rescore3d auto on a build without TM-align is also rejected early.
-    monkeypatch.setattr(kernels, "has_tmalign", lambda _name="sw_fast_0p_mmap": False)
+    monkeypatch.setattr(kernels, "has_rescore3d", lambda _name: False)
     with pytest.raises(SystemExit) as exit_info:
-        cli.main(["search", "q", "t", "--lolalign", flag, value])
+        cli.main(argv)
     assert exit_info.value.code == 2
     assert "requires --rescore3d on or --lolalign-force-cal" in capsys.readouterr().err
 
@@ -455,12 +472,14 @@ def test_search_cutoff_default_topk_and_level(command, flags, topk, level, expec
                                               monkeypatch, mock_foldseek, capsys):
     runs = []
     monkeypatch.setattr(cli, "cmd_" + command.replace("-", "_"), runs.append)
-    cli.main([command, "q", "t", "--lolalign", "--aa-weight", "0", *flags])
+    legacy = "--lolalign-fnr" in flags
+    cli.main([command, "q", "t", "--lolalign", "--aa-weight", "0",
+              "--rescore3d", "legacy" if legacy else "on", *flags])
     run, = runs
     err = capsys.readouterr().err
     assert cli._search_kwargs(run)["topk"] == topk
     assert run.lolalign_options["level"] == level
-    assert run.lolalign_options["cal_table"] == "scope_aa00"
+    assert run.lolalign_options["cal_table"] == ("scope_aa00_legacy" if legacy else "scope_aa00")
     assert ("calibrated at Stage-1 --topk 4096" in err) == expect_stage1_warn
 
 
@@ -468,10 +487,11 @@ def test_search_calibration_warns_on_score_modifiers_and_table_mismatch(monkeypa
     runs = []
     monkeypatch.setattr(cli, "cmd_search", runs.append)
     cli.main(["search", "q", "t", "--lolalign", "--lolalign-fnr", "0.20",
-              "--tm-fast1", "--no-rev", "--aa-weight", "0", "--lolalign-table", "scope_aa14"])
+              "--rescore3d", "legacy", "--tm-fast1", "--no-rev", "--aa-weight", "0",
+              "--lolalign-table", "scope_aa14_legacy"])
     err = capsys.readouterr().err
     assert "--tm-fast1, --no-rev" in err
-    assert "explicit calibration table scope_aa14 was calibrated at aa_weight=1.4" in err
+    assert "explicit calibration table scope_aa14_legacy was calibrated at aa_weight=1.4" in err
 
 
 @pytest.mark.parametrize("command", ("search", "easy-search"))
@@ -759,7 +779,7 @@ def test_lolalign_rejects_three_column_hits_unless_forced(flag, value, mock_fold
     hits = tmp_path / "unrescored.tsv"
     hits.write_text(f"{QUERY}\t{RELATED}\t1000\n")
     argv = ["lolalign", str(hits), "-o", "-", "--query", str(QUERY_PATH), "--target", str(DATA),
-            "--threads", "2"]
+            "--threads", "2", "--score-mode", "legacy" if flag == "--fnr" else "mit"]
     with pytest.raises(SystemExit, match=r"lDDT and TM.*--rescore3d on.*--force"):
         cli.main([*argv, flag, value])
     assert capsys.readouterr().out == ""
@@ -777,13 +797,13 @@ def test_lolalign_rejects_three_column_hits_unless_forced(flag, value, mock_fold
 def test_lolalign_reports_crc_clipping_only_when_hits_are_removed(max_k, expected_count, mock_foldseek, capsys):
     hits = [Hit(QUERY, RELATED, 300, 0.5, 0.5), Hit(QUERY, UNRELATED, 175, 0.4, 0.4)]
     results = lolalign_hits(hits, "-", query_paths=QUERY_PATH, target_paths=TARGET_PATHS,
-                            fnr=0.20, max_k=max_k, threads=2)
+                            score_mode="legacy", fnr=0.20, max_k=max_k, threads=2)
     captured = capsys.readouterr()
     assert len(results) == len(_tsv(captured.out)) == expected_count
     if max_k == 1:
         assert results[0].target == RELATED
     assert captured.out.splitlines()[0].split("\t") == HEADER
-    assert "table=scope_aa14 level=sfam_excl" in captured.err
+    assert "table=scope_aa14_legacy level=sfam_excl" in captured.err
     assert f"score_cutoff=174.4679 selected {expected_count}/2 pairs" in captured.err
     assert ("Clipping relaxes the unclipped CRC bound" in captured.err) == (max_k == 1)
 
@@ -791,7 +811,7 @@ def test_lolalign_reports_crc_clipping_only_when_hits_are_removed(max_k, expecte
 def test_lolalign_warns_on_zero_crc_cutoff_and_excl_sva(mock_foldseek, capsys):
     hits = [Hit(QUERY, RELATED, 300, 0.5, 0.5)]
     lolalign_hits(hits, query_paths=QUERY_PATH, target_paths=TARGET_PATHS,
-                  fnr=0.30, level="fold_excl", cal_table="cath_aa14", threads=2)
+                  score_mode="legacy", fnr=0.30, level="fold_excl", cal_table="cath_aa14_legacy", threads=2)
     err = capsys.readouterr().err
     assert "keeping all nonnegative Stage-2 hits" in err
     lolalign_hits(hits, query_paths=QUERY_PATH, target_paths=TARGET_PATHS,
@@ -1031,8 +1051,8 @@ def test_live_cli_calibrated_shortlists(backend, env, flags, summary, tmp_path, 
         pytest.skip(f"set {env} to run the live {backend} integration tests")
     raw = tmp_path / "raw.tsv"
     cli.main(["easy-search", str(QUERY_PATH), *map(str, TARGET_PATHS), "--lolalign",
-              "--lolalign-backend", backend, "--rescore3d", "on", "--threads", "2", "--workers", "1",
-              "--lolalign-keep-zerop", str(raw), *flags])
+              "--lolalign-backend", backend, "--rescore3d", "legacy" if "--lolalign-fnr" in flags else "on",
+              "--threads", "2", "--workers", "1", "--lolalign-keep-zerop", str(raw), *flags])
     captured = capsys.readouterr()
     assert summary in captured.err and "selected 1/2 pairs" in captured.err
     rows = _tsv(captured.out)
@@ -1042,7 +1062,7 @@ def test_live_cli_calibrated_shortlists(backend, env, flags, summary, tmp_path, 
     assert {hit.target for hit in lol._read_hits(raw)} == {RELATED, UNRELATED}
     if flags == ["--lolalign-fnr", "0.20"]:
         cli.main(["lolalign", str(raw), "--query", str(QUERY_PATH), "--target", *map(str, TARGET_PATHS),
-                  "--backend", backend, "--fnr", "0.20", "--threads", "2", "--workers", "1", "-o", "-"])
+                  "--backend", backend, "--fnr", "0.20", "--score-mode", "legacy", "--threads", "2", "--workers", "1", "-o", "-"])
         standalone = capsys.readouterr()
         assert _tsv(standalone.out) == rows
         assert summary in standalone.err and "selected 1/2 pairs" in standalone.err

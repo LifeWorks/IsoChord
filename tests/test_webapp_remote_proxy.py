@@ -1140,7 +1140,7 @@ def test_local_public_id_alias_prefetch_skips_fetch_and_kernel(client, monkeypat
     assert fetch_pdb.call_count == 1 and search.call_count == 2
 
 
-@pytest.mark.parametrize("stage1_max_k", [0, 5000])
+@pytest.mark.parametrize("stage1_max_k", [0, 1, 5000])
 def test_local_stage1_max_k_forwarded_only_when_positive(mini_db, tmp_path, stage1_max_k):
     from webapp.engine import FastZeroPEngine, parse_chain_text
 
@@ -1171,6 +1171,7 @@ def test_local_stage1_max_k_forwarded_only_when_positive(mini_db, tmp_path, stag
     if stage1_max_k:
         assert "--stage1-max-k" in cmd
         assert cmd[cmd.index("--stage1-max-k") + 1] == str(stage1_max_k)
+        assert int(cmd[cmd.index("--stage1-min-k") + 1]) <= stage1_max_k
     else:
         assert "--stage1-max-k" not in cmd
 
@@ -1555,8 +1556,8 @@ def test_engine_borderline_flags_with_sva(mini_db, monkeypatch):
     from webapp.engine import FastZeroPEngine
 
     eng = FastZeroPEngine([dict(id="mini", label="Mini", kind="scope", prefix=str(mini_db))], BINARY, threads=2)
-    if not eng.has_tmalign:
-        pytest.skip("binary built without TM-align")
+    if not eng.has_rescore3d:
+        pytest.skip("binary built without 3D rescoring")
     g = eng.get_gallery("mini")
 
     class FakeSVA:   # P(Fold) = 0.9 for the best row, 0.2 for the rest
@@ -1565,7 +1566,8 @@ def test_engine_borderline_flags_with_sva(mini_db, monkeypatch):
             fold = _np.array([0.9] + [0.2] * (n - 1))
             return dict(fam_p=fold, sfam_p=fold, fold_p=fold)
 
-    monkeypatch.setattr(g, "sva", FakeSVA())
+    table_attr = "sva_legacy" if eng.rescore3d_flag == "--rescore3d-legacy" else "sva"
+    monkeypatch.setattr(g, table_attr, FakeSVA())
     from webapp.engine import parse_chain_text
 
     ch = parse_chain_text(PDBS[0].read_text(), PDBS[0].name, None, "query")

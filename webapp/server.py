@@ -758,7 +758,7 @@ def create_app(engine: FastZeroPEngine, static_dir: str | Path) -> FastAPI:
                 n_domains=g.n_alignable,
                 default_topk=g.default_topk,
                 stage1_max_k=g.stage1_max_k,
-                has_sva=(g.sva is not None) and engine.has_tmalign and (not engine.vec3d) and (not engine.tm_fast1),
+                has_sva=engine.sva_for(g) is not None,
                 backend="local",
                 conformal={f"{a:.2f}": conformal_operating_point(g.kind, a) for a in CONFORMAL_ALPHAS},
             )
@@ -790,6 +790,7 @@ def create_app(engine: FastZeroPEngine, static_dir: str | Path) -> FastAPI:
         return dict(
             engine="sw_fast_0p_mmap (int8 AVX2, zero-parameter)",
             has_tmalign=engine.has_tmalign,
+            has_rescore3d=engine.has_rescore3d,
             scoring_profile=dict(vec3d=engine.vec3d, tm_fast1=engine.tm_fast1),
             max_residues=engine.max_residues,
             threads=engine.threads,
@@ -1052,7 +1053,8 @@ def create_app_from_env() -> FastAPI:
         binary = here.parent / "bin" / "sw_fast_0p_mmap"
     threads = int(os.environ.get("ZEROP_THREADS", str(min(os.cpu_count() or 4, 8))))
     max_par = int(os.environ.get("ZEROP_MAX_PARALLEL", "2"))
-    # Default to paper scalar 2-pass TM/LDDT so SVA calibrated probabilities match published tables
+    # Scalar 3D by default. MIT builds serve SVA probabilities with or without ZEROP_VEC3D;
+    # legacy TM-align builds serve them only for the paper scalar 2-pass profile.
     vec3d = os.environ.get("ZEROP_VEC3D", "0").strip().lower() in ("1", "true", "yes")
     tm_fast1 = os.environ.get("ZEROP_TM_FAST1", "0").strip().lower() in ("1", "true", "yes")
     max_res = int(os.environ.get("ZEROP_MAX_RESIDUES", "2500"))
