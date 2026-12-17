@@ -4882,7 +4882,7 @@ static int run_search(int argc, char** argv) {
     omp_set_num_threads(threads);
 
     const bool use_cands_tsv = !cands_tsv_path.empty();
-    const bool q_is_db = (!use_cands_tsv) && (::access((q_input + ".meta").c_str(), R_OK) == 0);
+    const bool q_is_db = (::access((q_input + ".meta").c_str(), R_OK) == 0) && (!use_cands_tsv || q_input != t_prefix);
 
     const bool t_has_tier0_file = (::access((t_prefix + ".tier0_fp16").c_str(), R_OK) == 0);
     const bool need_tier0_mmap = !diag_mode && !use_cands_tsv && (t_has_tier0_file || stage1ThreshSet || doDumpPre3d || doBnb);
@@ -5008,17 +5008,17 @@ static int run_search(int argc, char** argv) {
             size_t tab1 = line.find('\t');
             if (tab1 == std::string::npos) continue;
             size_t tab2 = line.find('\t', tab1 + 1);
-            int qid = tdb.find_name(line.data(), tab1);
+            int qid = qdb.find_name(line.data(), tab1);
             size_t tlen = (tab2 == std::string::npos) ? (line.size() - tab1 - 1) : (tab2 - tab1 - 1);
             int tid = tdb.find_name(line.data() + tab1 + 1, tlen);
-            if (qid < 0 || tid < 0 || tdb.doms[qid].L == 0 || tdb.doms[tid].L == 0) continue;
+            if (qid < 0 || tid < 0 || qdb.doms[qid].L == 0 || tdb.doms[tid].L == 0) continue;
             auto it = q2slot.find((uint32_t)qid);
             int slot;
             if (it == q2slot.end()) {
                 slot = (int)q_dom_ids.size();
                 q2slot[(uint32_t)qid] = slot;
                 q_dom_ids.push_back((uint32_t)qid);
-                self_tids.push_back(qid);
+                self_tids.push_back((!q_is_db && !noExcludeSelf) ? qid : -1);
                 cand_lists.emplace_back();
             } else {
                 slot = it->second;

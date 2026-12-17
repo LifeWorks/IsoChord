@@ -6,6 +6,7 @@ CATH S40 (374 MB), and larger AFDB galleries share one identical code path.
 """
 from __future__ import annotations
 
+import base64
 import bisect
 import collections
 import functools
@@ -36,6 +37,7 @@ from pathlib import Path
 import numpy as np
 
 from zerop import calibrate as cal
+from zerop import confidence as conf_mod
 from zerop import features as F
 from zerop import io as zio
 from zerop import pool
@@ -310,6 +312,7 @@ class ChainInput:
     seg: np.ndarray       # (L,) int32
     pdb: str              # PDB text for 3Dmol rendering
     labels: list[str]
+    conf: np.ndarray | None = None  # (L,) uint8 non-unit pLDDT confidence, or None for unit confidence
 
 
 def _kabsch(P: np.ndarray, Q: np.ndarray):
@@ -516,12 +519,40 @@ def list_chains_from_text(text: str, filename: str) -> list[tuple[str, int]]:
     return list(counts.items())
 
 
-def parse_chain_text(text: str, filename: str, chain: str | None, name: str) -> ChainInput:
+def _extract_plddt_conf(bb: S.Backbone, *, bfactor_is_plddt: bool) -> np.ndarray | None:
+    """Return non-unit (L,) uint8 pLDDT confidence bytes, or None when unit/unavailable."""
+    if not bfactor_is_plddt or bb.bfactor is None:
+        return None
+    bf = np.asarray(bb.bfactor, dtype=np.float32)
+    finite = bf[np.isfinite(bf)]
+    if finite.size == 0 or float(finite.max()) <= 0.0:
+        return None
+    if float(finite.max()) <= 1.0:
+        bf = bf * 100.0
+    conf = conf_mod.plddt_to_conf(bf, mode="ramp")
+    if bb.occ is not None:
+        occ = np.nan_to_num(np.asarray(bb.occ, dtype=np.float32), nan=1.0)
+        conf = conf * np.clip(occ, 0.0, 1.0)
+        conf[occ == 0.0] = 0.0
+    u8 = conf_mod.conf_to_u8(conf)
+    return u8 if bool(np.any(u8 != 255)) else None
+
+
+def parse_chain_text(
+    text: str,
+    filename: str,
+    chain: str | None,
+    name: str,
+    *,
+    bfactor_is_plddt: bool | None = None,
+) -> ChainInput:
     with tempfile.NamedTemporaryFile("w", suffix=Path(filename).suffix or ".pdb", delete=False) as tf:
         tf.write(text)
         tmp = Path(tf.name)
     try:
         bb = S.read_structure(tmp, name=name)
+        if bfactor_is_plddt is None:
+            bfactor_is_plddt = (S.bfactor_source(tmp) == "predicted")
     finally:
         tmp.unlink(missing_ok=True)
     if chain is not None:
@@ -539,7 +570,8 @@ def parse_chain_text(text: str, filename: str, chain: str | None, name: str) -> 
     if not pdb_text.strip() or pdb_text.strip() == "END":
         pdb_text = ca_to_pdb(bb.ca, bb.seq)
     labels = [f"{i}" for i in range(1, len(bb) + 1)]
-    return ChainInput(name=name, bb=bb.bb, seq=bb.seq, seg=bb.seg, pdb=pdb_text, labels=labels)
+    conf = _extract_plddt_conf(bb, bfactor_is_plddt=bool(bfactor_is_plddt))
+    return ChainInput(name=name, bb=bb.bb, seq=bb.seq, seg=bb.seg, pdb=pdb_text, labels=labels, conf=conf)
 
 
 class MmapGallery:
@@ -1380,12 +1412,14 @@ class RemoteDatabase:
             raise RemoteError(502, f"{self.label} backend returned invalid JSON")
 
     def search_cache_key(self, qchain: ChainInput, topk: int, exclude: str | None, mode: str) -> tuple:
+        conf_hash = hashlib.sha256(np.ascontiguousarray(qchain.conf, dtype=np.uint8).tobytes()).hexdigest()[:16] if qchain.conf is not None else ""
         return (
             hashlib.sha256(qchain.pdb.encode("utf-8")).hexdigest(),
             qchain.name,
             mode,
             exclude or None,
             int(topk),
+            conf_hash,
         )
 
     def bind_public_id(self, public_key: tuple, cache_key: tuple, query: dict | None = None) -> None:
@@ -1528,9 +1562,12 @@ class RemoteDatabase:
 
     def _fetch_search(self, qchain: ChainInput, topk: int, exclude: str | None, mode: str,
                       alpha: float, *, cache: bool = True) -> dict:
+        query_obj = dict(name=qchain.name, pdb=qchain.pdb)
+        if qchain.conf is not None:
+            query_obj["conf_u8"] = base64.b64encode(np.ascontiguousarray(qchain.conf, dtype=np.uint8).tobytes()).decode("ascii")
         body = dict(
             db=self.remote_db,
-            query=dict(name=qchain.name, pdb=qchain.pdb),
+            query=query_obj,
             top=DISPLAY_CAP,
             topk=topk,
             alpha=alpha,
@@ -1826,11 +1863,19 @@ class FastZeroPEngine:
             raise ValueError(f"This chain has {len(ch.seq):,} residues; the limit is {self.max_residues:,}. Pick another chain or upload a single domain.")
         X = F.featurize(ch.bb, ch.seg)
         v = pool.domain_vector(X, ch.seg) if include_tier0 else None
-        return zio.Entry(name=name, ca=ch.bb[:, 1].astype(np.float32), seq=ch.seq, feat=X, seg=ch.seg, vec=v)
+        return zio.Entry(name=name, ca=ch.bb[:, 1].astype(np.float32), seq=ch.seq, feat=X, seg=ch.seg, vec=v, conf=ch.conf)
 
     def _build_temp_db(self, td: Path, stem: str, entries: list[zio.Entry], *, include_tier0: bool = True) -> Path:
         raw_prefix = td / f"{stem}_raw"
         db_prefix = td / f"{stem}_db"
+        if any(e.conf is not None for e in entries):
+            entries = [
+                e if e.conf is not None else zio.Entry(
+                    name=e.name, ca=e.ca, seq=e.seq, feat=e.feat, seg=e.seg, vec=e.vec,
+                    conf=np.full(len(e.ca), 255, dtype=np.uint8), block_vecs=e.block_vecs,
+                )
+                for e in entries
+            ]
         paths = zio.write_set(raw_prefix, entries, require_tier0=include_tier0)
         tier0_arg = str(paths["tier0"]) if include_tier0 else "none"
         cmd = [
@@ -1843,6 +1888,8 @@ class FastZeroPEngine:
         ]
         if not include_tier0:
             cmd.append("--no-tier0")
+        if "conf" in paths:
+            cmd += ["--conf-u8", str(paths["conf"])]
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
         if r.returncode != 0:
             raise RuntimeError(f"createdb failed: {r.stderr[-400:]}")
@@ -1864,11 +1911,14 @@ class FastZeroPEngine:
 
     @staticmethod
     def query_sha256(qchain: ChainInput) -> str:
-        """Content hash of a parsed query chain (sequence, backbone coordinates, segments)."""
+        """Content hash of a parsed query chain (sequence, backbone coordinates, segments, confidence)."""
         h = hashlib.sha256()
         h.update(qchain.seq.encode())
         h.update(np.ascontiguousarray(qchain.bb, dtype=np.float32).tobytes())
         h.update(np.ascontiguousarray(qchain.seg, dtype=np.int32).tobytes())
+        if qchain.conf is not None:
+            h.update(b"\x01")
+            h.update(np.ascontiguousarray(qchain.conf, dtype=np.uint8).tobytes())
         return h.hexdigest()
 
     def _clear_public_aliases(self) -> None:
@@ -2078,6 +2128,7 @@ class FastZeroPEngine:
         min_k = min(STAGE1_MIN_K, g.n_alignable)
         if g.stage1_max_k:
             min_k = min(min_k, g.stage1_max_k)
+        use_conf = qchain.conf is not None
 
         if acquire_slot:
             self.slots.acquire()
@@ -2122,6 +2173,8 @@ class FastZeroPEngine:
                         cmd.append("--vec3d")
                     if self.tm_fast1:
                         cmd.append("--tm-fast1")
+                if use_conf:
+                    cmd.append("--conf-weight")
                 if exclude:
                     cmd += ["--exclude-name", exclude]
                 else:
@@ -2259,7 +2312,7 @@ class FastZeroPEngine:
             searched=g.n_alignable,
             stage1_topk=len(ordered_rows),
             mode="3d" if use_3d else "1d",
-            scoring_profile=dict(vec3d=self.vec3d, tm_fast1=self.tm_fast1, sva_applied=sva_ok),
+            scoring_profile=dict(vec3d=self.vec3d, tm_fast1=self.tm_fast1, sva_applied=sva_ok, conf_weight=use_conf),
             seconds=round(search_ms / 1000.0, 4),
             timing_ms=dict(
                 featurize=round(feat_ms, 1),
@@ -2282,6 +2335,7 @@ class FastZeroPEngine:
             raise ValueError(f"Structure B has {len(b.seq):,} residues; the limit is {self.max_residues:,}.")
         t_all = time.monotonic()
         use_3d = self.use_3d(mode)
+        use_conf = (a.conf is not None) or (b.conf is not None)
 
         if acquire_slot:
             self.slots.acquire()
@@ -2318,6 +2372,8 @@ class FastZeroPEngine:
                         cmd.append("--vec3d")
                     if self.tm_fast1:
                         cmd.append("--tm-fast1")
+                if use_conf:
+                    cmd.append("--conf-weight")
                 t0 = time.monotonic()
                 r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
                 secs = time.monotonic() - t0
@@ -2347,7 +2403,7 @@ class FastZeroPEngine:
         res = self._describe(a, b.seq, b.bb[:, 1], row, path)
         res.update(
             mode="3d" if use_3d else "1d",
-            scoring_profile=dict(vec3d=self.vec3d, tm_fast1=self.tm_fast1),
+            scoring_profile=dict(vec3d=self.vec3d, tm_fast1=self.tm_fast1, conf_weight=use_conf),
             seconds=round(secs, 4),
             total_ms=round((time.monotonic() - t_all) * 1000.0, 1),
             query=dict(L=len(a.seq), seq=a.seq, labels=a.labels),

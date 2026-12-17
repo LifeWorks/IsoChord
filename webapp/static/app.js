@@ -863,7 +863,7 @@ function showSearch(r, rt, keepSid = null) {
   $('#results').hidden = false; $('#results').classList.remove('single');
   const cath = r.db_kind === 'cath';
   const dbi = resultDbInfo(r);
-  $('#hits-sub').textContent = `${r.db_label || dbShort(dbi)}` + (r.searched != null ? ` · ${r.searched >= 1e6 ? fmtCount(r.searched) : r.searched.toLocaleString()} ${dbNoun(dbi)}` : '');
+  $('#hits-sub').textContent = `${r.db_label || dbShort(dbi)}` + (r.searched != null ? ` · ${r.searched >= 1e6 ? fmtCount(r.searched) : r.searched.toLocaleString()} ${dbNoun(dbi)}` : '') + (r.scoring_profile?.conf_weight ? ' · pLDDT-weighted' : '');
   renderConformal(r);
   const tm = r.timing_ms || {};
   const kern = tm.kernel != null ? tm.kernel : r.seconds != null ? r.seconds * 1000 : null;
@@ -1248,7 +1248,7 @@ function showPair(r) {
   state.result = r; state.sel = null;
   $('#results').hidden = false; $('#results').classList.add('single');
   $('#detail-title').textContent = `${r.query.label} ↔ ${r.target.label}`;
-  $('#detail-desc').innerHTML = `<b>${esc(r.query.label)}</b>: ${r.query.L} residues · <b>${esc(r.target.label)}</b>: ${r.target.L} residues`;
+  $('#detail-desc').innerHTML = `<b>${esc(r.query.label)}</b>: ${r.query.L} residues · <b>${esc(r.target.label)}</b>: ${r.target.L} residues${r.scoring_profile?.conf_weight ? ' · pLDDT-weighted' : ''}`;
   renderMetrics(r, r.query.L, r.target.L, true, null);
   state.pair = { kind: 'pair', qLabel: r.query.label, tLabel: r.target.label, qpdb: r.query.pdb, tpdb: r.target.pdb, res: r };
   $('#viewer-wrap').classList.remove('loading'); viewerMsg('');

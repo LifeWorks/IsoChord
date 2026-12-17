@@ -199,7 +199,7 @@
       <ol class="wn-list">
         <li><span class="step-n">1</span><div><b>A new local diagonal prefilter (<code>diag</code>).</b> Local diagonal matching replaces whole-chain pooling for Stage-1 screening, still with zero trained parameters. It lifts remote recall over the original prefilter on SCOPe40 (61% to 66%), unseen CATH S40 topologies (43% to 53%), and ECOD F40 (54% to 67%) at about 1,000 candidates per query.</div></li>
         <li><span class="step-n">2</span><div><b>1.4 s single-query AFDB-2M search, 4.6x smaller storage.</b> Resident <code>serve</code> mode searches all 2.03M AFDB-Clusters structures in about 1.4 s from a PDB file. Lossless compact <code>.ca_d16</code> storage is 4.6x smaller (9.6 GiB) and regenerates the exact 55D features on the fly.</div></li>
-        <li><span class="step-n">3</span><div><b>Continuous pLDDT weighting (<code>--conf-weight</code>).</b> Residues are weighted linearly from pLDDT 50 to 80 in both Stage-1 screening and alignment. This fixes the accuracy drop caused by low-confidence disordered tails in predicted structures (+4.7 pp AFDB homology ROC5, 3x fewer disordered top-10 false hits).</div></li>
+        <li><span class="step-n">3</span><div><b>Continuous pLDDT weighting (<code>--conf-weight</code>).</b> Residues are weighted linearly from pLDDT 50 to 80 in both Stage-1 screening and alignment. This fixes the accuracy drop caused by low-confidence disordered tails in predicted structures (+4.7 pp AFDB homology ROC5, 3x fewer disordered top-10 false hits) and is enabled by default on this site for AFDB-Clusters, ESM-Clusters, BFVD30, and predicted AlphaFold/ModelCIF queries.</div></li>
         <li><span class="step-n">4</span><div><b>8 prebuilt compact databases on Zenodo.</b> Download AFDB-Clusters 2M, ESM-Clusters 1.6M, BFVD30 v3 (1.29M viral structures), PDB50, Clustered PDB, SCOPe40, CATH S40, and ECOD F40 in one command from <a href="https://doi.org/10.5281/zenodo.25293491" target="_blank" rel="noopener">Zenodo (10.5281/zenodo.25293491) ↗</a>.</div></li>
         <li><span class="step-n">5</span><div><b>Pure-MIT default 3D scoring and expanded benchmarks.</b> Default builds are pure MIT with <code>TM<sub>ms</sub> × lrLDDT</code> Stage-3 rescoring, refitted Venn-Abers probabilities, and new validation on PDB-disjoint ECOD F40 and unseen CATH S40 topologies. See the <a href="https://github.com/ronboger/zerop/releases/latest" target="_blank" rel="noopener">latest release notes on GitHub ↗</a>.</div></li>
       </ol>
@@ -227,9 +227,9 @@
             <tr><td><b>SCOPe40</b></td><td>SCOPe 2.01 (40% seq ID)</td><td class="num">11,202 domains</td><td>Native (Fold / Superfam)</td></tr>
             <tr><td><b>CATH S40</b></td><td>CATH S40 non-redundant</td><td class="num">30,744 domains</td><td>Native (Topology / Homology)</td></tr>
             <tr><td><b>PDB50</b></td><td>RCSB PDB (50% seq ID, 80% cov; 1.54M chains)</td><td class="num">76,080 structures</td><td>SCOPe40-transferred</td></tr>
-            <tr><td><b>BFVD30</b></td><td>BFVD v3 viral proteins (30% seq ID, 80% cov; 5.78M models, CC-BY 4.0)</td><td class="num">1,291,880 structures</td><td>SCOPe40-transferred</td></tr>
-            <tr><td><b>ESM-Clusters</b></td><td>AFESM metagenomic-only structural clusters (ESMAtlas30 pTM/pLDDT ≥ 0.7, CC-BY 4.0)</td><td class="num">1,583,999 structures</td><td>SCOPe40-transferred</td></tr>
-            <tr><td><b>AFDB-Clusters</b></td><td>AlphaFold DB clusters</td><td class="num">2,026,453 structures</td><td>SCOPe40-transferred</td></tr>
+            <tr><td><b>BFVD30</b></td><td>BFVD v3 viral proteins (30% seq ID, 80% cov; 5.78M models, CC-BY 4.0)</td><td class="num">1,291,880 structures</td><td>SCOPe40-transferred · pLDDT-weighted</td></tr>
+            <tr><td><b>ESM-Clusters</b></td><td>AFESM metagenomic-only structural clusters (ESMAtlas30 pTM/pLDDT ≥ 0.7, CC-BY 4.0)</td><td class="num">1,583,999 structures</td><td>SCOPe40-transferred · pLDDT-weighted</td></tr>
+            <tr><td><b>AFDB-Clusters</b></td><td>AlphaFold DB clusters</td><td class="num">2,026,453 structures</td><td>SCOPe40-transferred · pLDDT-weighted</td></tr>
           </tbody>
         </table>
       </div>

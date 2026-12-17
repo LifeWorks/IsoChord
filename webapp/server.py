@@ -679,7 +679,14 @@ def create_app(engine: FastZeroPEngine, static_dir: str | Path) -> FastAPI:
                 raise HTTPException(400, "invalid domain id")
             try:
                 pdb_text = await asyncio.to_thread(rdb.structure_pdb, sid_clean)
-                ch = await asyncio.to_thread(parse_chain_text, pdb_text, f"{sid_clean}.pdb", None, name)
+                ch = await asyncio.to_thread(
+                    parse_chain_text,
+                    pdb_text,
+                    f"{sid_clean}.pdb",
+                    None,
+                    name,
+                    bfactor_is_plddt=(rdb.kind in ("afdb", "bfvd", "esm")),
+                )
             except RemoteError as e:
                 raise HTTPException(400 if e.status == 404 else e.status, e.detail)
             except ValueError as e:
@@ -696,7 +703,9 @@ def create_app(engine: FastZeroPEngine, static_dir: str | Path) -> FastAPI:
             if sid_clean not in g.records:
                 raise HTTPException(400, f"{sid_clean} is not in {g.label}")
             pdb_text = await asyncio.to_thread(g.structure_pdb, sid_clean)
-            ch = await asyncio.to_thread(parse_chain_text, pdb_text, f"{sid_clean}.pdb", None, name)
+            ch = await asyncio.to_thread(
+                parse_chain_text, pdb_text, f"{sid_clean}.pdb", None, name, bfactor_is_plddt=False
+            )
             return ch, dict(kind="gallery", db=g.id, id=sid_clean, label=sid_clean, chain=None)
 
         got = await fetch_text(file, structure_id, pdb_id, af_id)
@@ -713,7 +722,10 @@ def create_app(engine: FastZeroPEngine, static_dir: str | Path) -> FastAPI:
             chain = resolve_chain_id(chain, chains)
             if chain is None and len(chains) > 1:
                 chain = default_chain(chains)
-            ch = await asyncio.to_thread(parse_chain_text, text, fname, chain, name)
+            bfactor_is_plddt = True if kind == "afdb" else (False if kind == "pdb" else None)
+            ch = await asyncio.to_thread(
+                parse_chain_text, text, fname, chain, name, bfactor_is_plddt=bfactor_is_plddt
+            )
         except Exception as e:
             raise HTTPException(400, public_structure_error(e, requested_chain, chains))
 
