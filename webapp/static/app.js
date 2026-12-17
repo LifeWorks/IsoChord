@@ -1718,11 +1718,15 @@ window.addEventListener('DOMContentLoaded', async () => {
   });
   setupTips();
   setupKeys();
+  const openWhatsNew = () => { if ($('#whats-new')) $('#whats-new').open = true; };
+  if ($('#whats-new-link')) $('#whats-new-link').onclick = openWhatsNew;
+  if ($('#whats-new-foot')) $('#whats-new-foot').onclick = openWhatsNew;
   $('#how-link').onclick = () => { $('#how').open = true; };
   const openHow = () => { $('#how').open = true; };
   if ($('#cov-link')) $('#cov-link').onclick = openHow;
   if ($('#privacy-link')) $('#privacy-link').onclick = openHow;
   document.addEventListener('click', e => { if (e.target.closest('.open-privacy')) openHow(); });
+  if (location.hash === '#whats-new') openWhatsNew();
   if (['#how', '#db-coverage', '#privacy'].includes(location.hash)) $('#how').open = true;
   setupViewer();
   setupDownloads();

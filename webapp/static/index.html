@@ -36,6 +36,8 @@
         <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 1.5h5.5L13 5v9.5H4z M9.5 1.5V5H13" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>bioRxiv Preprint <span class="ext" aria-hidden="true">↗</span></a>
       <a class="pill" href="https://github.com/ronboger/zerop" target="_blank" rel="noopener">
         <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>GitHub <span class="ext" aria-hidden="true">↗</span></a>
+      <a class="pill" href="#whats-new" id="whats-new-link">
+        <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.5l1.6 4.1 4.1 1.6-4.1 1.6L8 12.9l-1.6-4.1-4.1-1.6 4.1-1.6z" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/></svg>What's new</a>
       <a class="pill" href="#how" id="how-link">
         <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.5" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M6.3 6.2a1.8 1.8 0 113 1.4c-.7.5-1.3.9-1.3 1.8M8 11.4v.1" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>How 0p works</a>
       <div class="token" id="token-box">
@@ -184,6 +186,20 @@
     </div>
   </section>
 
+  <details class="about card" id="whats-new">
+    <summary>
+      <span class="about-title">What's new in 0p v2</span>
+      <span class="about-sub">diag prefilter · pLDDT weighting · sub-second AFDB-2M · Zenodo databases</span>
+    </summary>
+    <ol class="steps">
+      <li><span class="step-n">1</span><div><b>New diagonal prefilter (<code>diag</code>).</b> Local diagonal matching replaces whole-chain pooling for Stage-1 screening with zero trained parameters, lifting remote recall over v1 across SCOPe40 (61% to 66%), CATH S40 unseen topologies (43% to 53%), and ECOD F40 (54% to 67%) at ~1,000 candidates per query.</div></li>
+      <li><span class="step-n">2</span><div><b>Sub-second single-query AFDB-2M search.</b> Resident <code>serve</code> mode searches all 2.03M AFDB-Clusters structures in 0.52 s (1.38 s from a PDB file), with lossless compact <code>.ca_d16</code> storage regenerating exact 55D features on the fly.</div></li>
+      <li><span class="step-n">3</span><div><b>Continuous pLDDT weighting (<code>--conf-weight</code>).</b> Residues are weighted linearly from pLDDT 50 to 80 in both Stage-1 screening and alignment, fixing the accuracy drop caused by low-confidence disordered tails in predicted structures (+4.7 pp AFDB homology ROC5, 3x fewer disordered top-10 false hits).</div></li>
+      <li><span class="step-n">4</span><div><b>Prebuilt compact databases on Zenodo.</b> Download AFDB-Clusters 2M, ESM-Clusters 1.6M, BFVD30 v3 (1.29M viral structures), PDB50, Clustered PDB, SCOPe40, CATH S40, and ECOD F40 in one command from <a href="https://doi.org/10.5281/zenodo.25293491" target="_blank" rel="noopener">Zenodo (10.5281/zenodo.25293491) ↗</a>.</div></li>
+      <li><span class="step-n">5</span><div><b>Pure-MIT default 3D scoring &amp; expanded benchmarks.</b> Default builds are pure MIT with <code>TM<sub>ms</sub> × lrLDDT</code> Stage-3 rescoring, refitted Venn-Abers probabilities, and new validation on PDB-disjoint ECOD F40 and unseen CATH topologies. See the <a href="https://github.com/ronboger/zerop/releases/tag/v2" target="_blank" rel="noopener">v2.0.0 release notes ↗</a>.</div></li>
+    </ol>
+  </details>
+
   <details class="about card" id="how">
     <summary>
       <span class="about-title">How 0p works</span>
@@ -222,7 +238,7 @@
 
   <footer class="foot">
     <span>0p · Cα protein structure search</span>
-    <span class="muted">Cite: Boger &amp; Doudna, <a href="https://www.biorxiv.org/content/10.64898/2026.12.03.771265v1" target="_blank" rel="noopener"><i>bioRxiv</i> 2026 ↗</a> · <a href="#db-coverage" id="cov-link">Database coverage</a> · <a href="#privacy" id="privacy-link">Data privacy</a> · <a href="https://github.com/ronboger/zerop" target="_blank" rel="noopener">GitHub ↗</a></span>
+    <span class="muted">Cite: Boger &amp; Doudna, <a href="https://www.biorxiv.org/content/10.64898/2026.12.03.771265v1" target="_blank" rel="noopener"><i>bioRxiv</i> 2026 ↗</a> · <a href="#whats-new" id="whats-new-foot">What's new</a> · <a href="#db-coverage" id="cov-link">Database coverage</a> · <a href="#privacy" id="privacy-link">Data privacy</a> · <a href="https://github.com/ronboger/zerop" target="_blank" rel="noopener">GitHub ↗</a></span>
   </footer>
 </main>
 
