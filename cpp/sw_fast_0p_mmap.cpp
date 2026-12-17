@@ -6317,8 +6317,8 @@ static int run_search(int argc, char** argv) {
     if (!out_path.empty() && out_path != "/dev/null") {
         FILE* fp = std::fopen(out_path.c_str(), "wb");
         if (!fp) { std::cerr << "Cannot write " << out_path << "\n"; return 1; }
-        static thread_local char io_buf[1 << 20];
-        std::setvbuf(fp, io_buf, _IOFBF, sizeof(io_buf));
+        std::vector<char> io_buf(1 << 20);
+        std::setvbuf(fp, io_buf.data(), _IOFBF, io_buf.size());
         for (int qi = 0; qi < Q_cnt; qi++) {
             if (!q_out_tsv[qi].empty()) {
                 size_t wr = std::fwrite(q_out_tsv[qi].data(), 1, q_out_tsv[qi].size(), fp);
@@ -6357,8 +6357,8 @@ static int run_search(int argc, char** argv) {
     if (doDumpPre3d) {
         FILE* fpd = std::fopen(dump_pre3d_path.c_str(), "wb");
         if (!fpd) { std::cerr << "Cannot write " << dump_pre3d_path << "\n"; return 1; }
-        static thread_local char pre3d_io_buf[1 << 20];
-        std::setvbuf(fpd, pre3d_io_buf, _IOFBF, sizeof(pre3d_io_buf));
+        std::vector<char> pre3d_io_buf(1 << 20);
+        std::setvbuf(fpd, pre3d_io_buf.data(), _IOFBF, pre3d_io_buf.size());
         for (int qi = 0; qi < Q_cnt; qi++) {
             if (!q_out_pre3d[qi].empty()) {
                 size_t wr = std::fwrite(q_out_pre3d[qi].data(), 1, q_out_pre3d[qi].size(), fpd);
