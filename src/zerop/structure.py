@@ -195,10 +195,16 @@ def _cif_categories(path: Path, *names):
     }
 
 
+# Filenames written by structure predictors whose PDB output carries no prediction header:
+# AlphaFold DB (AF-<acc>-F1-model_v4), ColabFold (<job>_unrelaxed_rank_001_alphafold2_ptm_...),
+# and ESMFold. Experimental metadata in the file still takes precedence.
+_PREDICTED_STEM = re.compile(r"^AF-|_(?:un)?relaxed_rank_\d+|alphafold|colabfold|esmfold", re.IGNORECASE)
+
+
 def bfactor_source(path) -> str:
     """Classify a file's B-factor field from its structure metadata."""
     path = Path(path)
-    predicted = structure_stem(path).upper().startswith("AF-")
+    predicted = _PREDICTED_STEM.search(structure_stem(path)) is not None
     if is_cif_path(path):
         qa_categories = ("_ma_qa_metric", "_ma_qa_metric_global", "_ma_qa_metric_local")
         cats = _cif_categories(path, "_exptl", "_struct", "_software", *qa_categories)

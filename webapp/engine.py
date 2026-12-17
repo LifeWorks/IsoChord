@@ -396,14 +396,27 @@ def alignment_strings(qseq: str, tseq: str, path: list[tuple[int, int]]):
     return dict(q="".join(qa), t="".join(ta), mid="".join(mid), q_start=path[0][0], t_start=path[0][1])
 
 
-def ca_to_pdb(ca: np.ndarray, seq: str, chain_id: str = "A") -> str:
-    """Synthesize a clean CA-only PDB string directly from mmap'd coordinates."""
+def ca_to_pdb(ca: np.ndarray, seq: str, chain_id: str = "A", bfactors=None) -> str:
+    """Synthesize a clean CA-only PDB string directly from mmap'd coordinates.
+
+    ``bfactors`` (one value per residue) fills the B-factor column, e.g. pLDDT for predicted
+    chains. Without it the column is 0.00, which never reads as pLDDT (see
+    ``_extract_plddt_conf``): a constant placeholder such as 50.00 would decode to zero
+    confidence for every residue when the caller treats B-factors as pLDDT.
+    """
+    if bfactors is None:
+        bvals = np.zeros(len(seq), dtype=np.float64)
+    else:
+        bvals = np.nan_to_num(np.asarray(bfactors, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
+        if bvals.shape != (len(seq),):
+            raise ValueError(f"ca_to_pdb: expected {len(seq)} B-factors, got {bvals.shape}")
+        bvals = np.clip(bvals, 0.0, 999.99)
     lines = []
-    for idx, (xyz, aa) in enumerate(zip(ca, seq), 1):
+    for idx, (xyz, aa, b) in enumerate(zip(ca, seq, bvals), 1):
         res3 = ONE_TO_THREE.get(aa, "ALA")
         lines.append(
             f"ATOM  {idx:5d}  CA  {res3:3s} {chain_id:1s}{idx:4d}    "
-            f"{xyz[0]:8.3f}{xyz[1]:8.3f}{xyz[2]:8.3f}  1.00 50.00           C  "
+            f"{xyz[0]:8.3f}{xyz[1]:8.3f}{xyz[2]:8.3f}  1.00{b:6.2f}           C  "
         )
     lines.append("END")
     return "\n".join(lines) + "\n"
@@ -505,14 +518,36 @@ def _extract_chain_pdb_from_text(text: str, filename: str, chain: str | None) ->
     return "\n".join(lines) + "\n"
 
 
+_TMP_NAME_UNSAFE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def _structure_temp_name(filename: str) -> str:
+    """Safe basename for writing decoded structure ``text`` under its original filename.
+
+    The basename is kept because ``zerop.structure.bfactor_source`` reads prediction hints from
+    it (for example AlphaFold DB ``AF-...`` files whose header lines were stripped). The text
+    is already decompressed, so a trailing ``.gz`` is dropped, and a name without a structure
+    suffix gets ``.pdb`` (the parser default).
+    """
+    base = _TMP_NAME_UNSAFE.sub("_", Path(str(filename or "").replace("\\", "/")).name).lstrip(".")
+    if base.lower().endswith(".gz"):
+        base = base[:-3]
+    base = base[-120:].lstrip(".") or "upload.pdb"
+    if not base.lower().endswith(S.STRUCT_SUFFIXES):
+        base += ".pdb"
+    return base
+
+
+def _with_structure_tempfile(text: str, filename: str, fn):
+    """Write ``text`` to a private temp dir under its sanitized original name and call ``fn(path)``."""
+    with tempfile.TemporaryDirectory(prefix="zerop_in_") as td:
+        tmp = Path(td) / _structure_temp_name(filename)
+        tmp.write_text(text)
+        return fn(tmp)
+
+
 def list_chains_from_text(text: str, filename: str) -> list[tuple[str, int]]:
-    with tempfile.NamedTemporaryFile("w", suffix=Path(filename).suffix or ".pdb", delete=False) as tf:
-        tf.write(text)
-        tmp = Path(tf.name)
-    try:
-        bb = S.read_structure(tmp, name="query")
-    finally:
-        tmp.unlink(missing_ok=True)
+    bb = _with_structure_tempfile(text, filename, lambda tmp: S.read_structure(tmp, name="query"))
     counts: dict[str, int] = {}
     for c in bb.chains:
         counts[c] = counts.get(c, 0) + 1
@@ -526,6 +561,9 @@ def _extract_plddt_conf(bb: S.Backbone, *, bfactor_is_plddt: bool) -> np.ndarray
     bf = np.asarray(bb.bfactor, dtype=np.float32)
     finite = bf[np.isfinite(bf)]
     if finite.size == 0 or float(finite.max()) <= 0.0:
+        return None
+    # pLDDT lives in [0, 100] (or [0, 1]); anything outside is a crystallographic B-factor.
+    if float(finite.min()) < 0.0 or float(finite.max()) > 100.0:
         return None
     if float(finite.max()) <= 1.0:
         bf = bf * 100.0
@@ -546,15 +584,19 @@ def parse_chain_text(
     *,
     bfactor_is_plddt: bool | None = None,
 ) -> ChainInput:
-    with tempfile.NamedTemporaryFile("w", suffix=Path(filename).suffix or ".pdb", delete=False) as tf:
-        tf.write(text)
-        tmp = Path(tf.name)
-    try:
-        bb = S.read_structure(tmp, name=name)
-        if bfactor_is_plddt is None:
-            bfactor_is_plddt = (S.bfactor_source(tmp) == "predicted")
-    finally:
-        tmp.unlink(missing_ok=True)
+    """Parse one chain of an uploaded or fetched structure.
+
+    ``bfactor_is_plddt``: True for sources known to carry pLDDT (AlphaFold DB fetches, predicted
+    remote databases), False for sources known not to (RCSB, experimental galleries), and None
+    to auto-detect from the file itself: only AlphaFold / ModelCIF metadata or an AlphaFold-style
+    filename count (``zerop.structure.bfactor_source``); experimental headers always win and
+    files without prediction metadata stay unweighted.
+    """
+    def _read(tmp: Path):
+        b = S.read_structure(tmp, name=name)
+        return b, (S.bfactor_source(tmp) == "predicted") if bfactor_is_plddt is None else bool(bfactor_is_plddt)
+
+    bb, bfactor_is_plddt = _with_structure_tempfile(text, filename, _read)
     if chain is not None:
         bb = bb.select_chain(chain)
     else:
@@ -566,9 +608,12 @@ def parse_chain_text(
             chain = chains[0]
     if len(bb) < 5:
         raise ValueError(f"chain has only {len(bb)} CA residues (minimum 5)")
-    pdb_text = _extract_chain_pdb_from_text(text, filename, chain)
-    if not pdb_text.strip() or pdb_text.strip() == "END":
-        pdb_text = ca_to_pdb(bb.ca, bb.seq)
+    pdb_text = _extract_chain_pdb_from_text(text, _structure_temp_name(filename), chain)
+    # ChainInput.pdb is what a remote backend re-parses (with query.conf_u8 checked against its
+    # length), so it must hold exactly the residues featurized here.
+    n_ca = len({ln[17:27] for ln in pdb_text.splitlines() if ln.startswith("ATOM") and ln[12:16].strip() == "CA"})
+    if n_ca != len(bb):
+        pdb_text = ca_to_pdb(bb.ca, bb.seq, bfactors=bb.bfactor)
     labels = [f"{i}" for i in range(1, len(bb) + 1)]
     conf = _extract_plddt_conf(bb, bfactor_is_plddt=bool(bfactor_is_plddt))
     return ChainInput(name=name, bb=bb.bb, seq=bb.seq, seg=bb.seg, pdb=pdb_text, labels=labels, conf=conf)
@@ -590,6 +635,9 @@ class MmapGallery:
         self.sva_legacy = cal.SVALookup(self.sva_table, mode="legacy") if self.sva_table else None
         self.default_topk: int = int(spec.get("default_topk", 1000))
         self.stage1_max_k: int = max(0, int(spec.get("stage1_max_k", 0)))
+        # Predicted galleries ship per-residue pLDDT confidence as <prefix>.conf_u8; searches
+        # against them are confidence-weighted by default (like the remote predicted DBs).
+        self.has_conf: bool = Path(f"{self.prefix}.conf_u8").is_file()
 
         self._f_meta = self._m_meta = None
         self._f_aa = self._m_aa = None
@@ -1256,11 +1304,14 @@ class RemoteDatabase:
     The upstream must implement three endpoints (bearer-token auth):
 
     * ``POST {remote_url}/api/search`` with JSON
-      ``{"db", "query": {"name", "pdb"}, "top", "topk", "alpha", "mode", "exclude"}``,
-      returning the same JSON object as :meth:`FastZeroPEngine.search`. An optional
+      ``{"db", "query": {"name", "pdb"[, "conf_u8"]}, "top", "topk", "alpha", "mode", "exclude"}``,
+      returning the same JSON object as :meth:`FastZeroPEngine.search`. ``query.conf_u8`` is
+      the base64 per-residue pLDDT confidence (one byte per residue of ``query.pdb``), sent only
+      for predicted queries. An optional
       response ``index_version`` identifies the index used. Requests with
       ``no_cache: true`` must bypass upstream caching.
-    * ``GET {remote_url}/api/structure/{db}/{sid}`` returning PDB text.
+    * ``GET {remote_url}/api/structure/{db}/{sid}`` returning PDB text. For predicted databases
+      the B-factor column carries pLDDT (or 0.00 when unknown), which gallery-ID queries reuse.
     * ``GET {remote_url}/api/domains?db=&q=&limit=`` returning a list of
       ``{"sid", "sccs", "protein", "L"}``.
 
@@ -2128,7 +2179,7 @@ class FastZeroPEngine:
         min_k = min(STAGE1_MIN_K, g.n_alignable)
         if g.stage1_max_k:
             min_k = min(min_k, g.stage1_max_k)
-        use_conf = qchain.conf is not None
+        use_conf = qchain.conf is not None or bool(getattr(g, "has_conf", False))
 
         if acquire_slot:
             self.slots.acquire()
