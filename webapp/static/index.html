@@ -186,19 +186,25 @@
     </div>
   </section>
 
-  <details class="about card" id="whats-new">
-    <summary>
-      <span class="about-title">What's new in 0p v2</span>
-      <span class="about-sub">diag prefilter · pLDDT weighting · sub-second AFDB-2M · Zenodo databases</span>
-    </summary>
-    <ol class="steps">
-      <li><span class="step-n">1</span><div><b>New diagonal prefilter (<code>diag</code>).</b> Local diagonal matching replaces whole-chain pooling for Stage-1 screening with zero trained parameters, lifting remote recall over v1 across SCOPe40 (61% to 66%), CATH S40 unseen topologies (43% to 53%), and ECOD F40 (54% to 67%) at ~1,000 candidates per query.</div></li>
-      <li><span class="step-n">2</span><div><b>Sub-second single-query AFDB-2M search.</b> Resident <code>serve</code> mode searches all 2.03M AFDB-Clusters structures in 0.52 s (1.38 s from a PDB file), with lossless compact <code>.ca_d16</code> storage regenerating exact 55D features on the fly.</div></li>
-      <li><span class="step-n">3</span><div><b>Continuous pLDDT weighting (<code>--conf-weight</code>).</b> Residues are weighted linearly from pLDDT 50 to 80 in both Stage-1 screening and alignment, fixing the accuracy drop caused by low-confidence disordered tails in predicted structures (+4.7 pp AFDB homology ROC5, 3x fewer disordered top-10 false hits).</div></li>
-      <li><span class="step-n">4</span><div><b>Prebuilt compact databases on Zenodo.</b> Download AFDB-Clusters 2M, ESM-Clusters 1.6M, BFVD30 v3 (1.29M viral structures), PDB50, Clustered PDB, SCOPe40, CATH S40, and ECOD F40 in one command from <a href="https://doi.org/10.5281/zenodo.25293491" target="_blank" rel="noopener">Zenodo (10.5281/zenodo.25293491) ↗</a>.</div></li>
-      <li><span class="step-n">5</span><div><b>Pure-MIT default 3D scoring &amp; expanded benchmarks.</b> Default builds are pure MIT with <code>TM<sub>ms</sub> × lrLDDT</code> Stage-3 rescoring, refitted Venn-Abers probabilities, and new validation on PDB-disjoint ECOD F40 and unseen CATH topologies. See the <a href="https://github.com/ronboger/zerop/releases/tag/v2" target="_blank" rel="noopener">v2.0.0 release notes ↗</a>.</div></li>
-    </ol>
-  </details>
+  <dialog class="wn-modal" id="whats-new" aria-labelledby="wn-title" aria-describedby="wn-lede">
+    <div class="wn-card">
+      <header class="wn-head">
+        <div class="wn-head-text">
+          <span class="wn-date"><time datetime="2026-12-17">Dec 17, 2026</time></span>
+          <h2 class="wn-title" id="wn-title">What's new</h2>
+          <p class="wn-lede" id="wn-lede">We've made some meaningful updates to 0p. Here is what changed on December 17, 2026.</p>
+        </div>
+        <button type="button" class="wn-close" id="whats-new-close" aria-label="Close What's new">&times;</button>
+      </header>
+      <ol class="wn-list">
+        <li><span class="step-n">1</span><div><b>A new local diagonal prefilter (<code>diag</code>).</b> Local diagonal matching replaces whole-chain pooling for Stage-1 screening, still with zero trained parameters. It lifts remote recall over the original prefilter on SCOPe40 (61% to 66%), unseen CATH S40 topologies (43% to 53%), and ECOD F40 (54% to 67%) at about 1,000 candidates per query.</div></li>
+        <li><span class="step-n">2</span><div><b>1.4 s single-query AFDB-2M search, 4.6x smaller storage.</b> Resident <code>serve</code> mode searches all 2.03M AFDB-Clusters structures in about 1.4 s from a PDB file. Lossless compact <code>.ca_d16</code> storage is 4.6x smaller (9.6 GiB) and regenerates the exact 55D features on the fly.</div></li>
+        <li><span class="step-n">3</span><div><b>Continuous pLDDT weighting (<code>--conf-weight</code>).</b> Residues are weighted linearly from pLDDT 50 to 80 in both Stage-1 screening and alignment. This fixes the accuracy drop caused by low-confidence disordered tails in predicted structures (+4.7 pp AFDB homology ROC5, 3x fewer disordered top-10 false hits).</div></li>
+        <li><span class="step-n">4</span><div><b>8 prebuilt compact databases on Zenodo.</b> Download AFDB-Clusters 2M, ESM-Clusters 1.6M, BFVD30 v3 (1.29M viral structures), PDB50, Clustered PDB, SCOPe40, CATH S40, and ECOD F40 in one command from <a href="https://doi.org/10.5281/zenodo.25293491" target="_blank" rel="noopener">Zenodo (10.5281/zenodo.25293491) ↗</a>.</div></li>
+        <li><span class="step-n">5</span><div><b>Pure-MIT default 3D scoring and expanded benchmarks.</b> Default builds are pure MIT with <code>TM<sub>ms</sub> × lrLDDT</code> Stage-3 rescoring, refitted Venn-Abers probabilities, and new validation on PDB-disjoint ECOD F40 and unseen CATH S40 topologies. See the <a href="https://github.com/ronboger/zerop/releases/latest" target="_blank" rel="noopener">latest release notes on GitHub ↗</a>.</div></li>
+      </ol>
+    </div>
+  </dialog>
 
   <details class="about card" id="how">
     <summary>

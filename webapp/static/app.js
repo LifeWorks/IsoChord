@@ -562,7 +562,7 @@ function renderExamples() {
     const id = ex.value || `${ex.a} / ${ex.b}`;
     const cls = ex.value ? tagOf(ex.value) : (tagOf(ex.a) === tagOf(ex.b) ? tagOf(ex.a) : 'mixed');
     const action = state.mode === 'align' ? 'Fill in both structures (then press Align)' : `Fill in this ${cls === 'afdb' ? 'AlphaFold DB' : 'RCSB PDB'} ID (then press Search)`;
-    const tip = `${ex.label} · ${id} — ${action}`;
+    const tip = `${ex.label} · ${id}: ${action}`;
     return `<button type="button" class="chip" data-i="${i}" title="${esc(tip)}"><span class="tag ${cls}">${esc(id)}</span><span class="chip-label">${esc(ex.label)}</span><small class="chip-sub">${esc(ex.sub || '')}</small></button>`;
   }).join('');
   $$('#example-chips .chip').forEach(c => c.onclick = () => runExample(list[+c.dataset.i]));
@@ -1647,12 +1647,56 @@ function setupTips() {
   state.hideTip = () => { if (cur) cur.blur(); hide(); };
 }
 
+// "What's new" pop-out: opens from the header pill, the footer link, or #whats-new;
+// closes on the x button, Escape, or a click on the backdrop outside the card.
+function setupWhatsNew() {
+  const dlg = $('#whats-new');
+  if (!dlg) return;
+  const clearHash = () => {
+    if (location.hash === '#whats-new') history.replaceState(null, '', location.pathname + location.search);
+  };
+  const open = () => {
+    if (dlg.open) return;
+    if (state.hideTip) state.hideTip();
+    if (typeof dlg.showModal === 'function') dlg.showModal(); else dlg.setAttribute('open', '');
+    document.documentElement.classList.add('modal-open');
+    const btn = $('#whats-new-close');
+    if (btn) btn.focus();
+  };
+  const close = () => {
+    if (!dlg.open) return;
+    if (typeof dlg.close === 'function') dlg.close(); else { dlg.removeAttribute('open'); dlg.dispatchEvent(new Event('close')); }
+  };
+  dlg.addEventListener('close', () => {
+    document.documentElement.classList.remove('modal-open');
+    clearHash();
+  });
+  // A click whose target is the dialog itself landed on the backdrop, outside .wn-card.
+  // Track where the press began so a text selection dragged out of the card does not close it.
+  let downOnBackdrop = false;
+  dlg.addEventListener('pointerdown', e => { downOnBackdrop = e.target === dlg; });
+  dlg.addEventListener('click', e => { if (e.target === dlg && downOnBackdrop) close(); downOnBackdrop = false; });
+  dlg.addEventListener('keydown', e => {
+    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); }
+  });
+  const btn = $('#whats-new-close');
+  if (btn) btn.onclick = close;
+  ['#whats-new-link', '#whats-new-foot'].forEach(sel => {
+    const a = $(sel);
+    if (a) a.onclick = e => { e.preventDefault(); open(); };
+  });
+  window.addEventListener('hashchange', () => { if (location.hash === '#whats-new') open(); });
+  if (location.hash === '#whats-new') open();
+}
+
 // Keyboard: ArrowUp / ArrowDown move through hit rows, "/" focuses the hit filter,
 // Escape closes tooltips and clears the filter.
 function setupKeys() {
   const editable = el => !!el && (el.isContentEditable || /^(INPUT|SELECT|TEXTAREA)$/.test(el.tagName));
   document.addEventListener('keydown', e => {
     if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey) return;
+    const wn = $('#whats-new');
+    if (wn && wn.open) return;
     const ae = document.activeElement;
     if (e.key === 'Escape') {
       if (state.hideTip) state.hideTip();
@@ -1718,15 +1762,12 @@ window.addEventListener('DOMContentLoaded', async () => {
   });
   setupTips();
   setupKeys();
-  const openWhatsNew = () => { if ($('#whats-new')) $('#whats-new').open = true; };
-  if ($('#whats-new-link')) $('#whats-new-link').onclick = openWhatsNew;
-  if ($('#whats-new-foot')) $('#whats-new-foot').onclick = openWhatsNew;
+  setupWhatsNew();
   $('#how-link').onclick = () => { $('#how').open = true; };
   const openHow = () => { $('#how').open = true; };
   if ($('#cov-link')) $('#cov-link').onclick = openHow;
   if ($('#privacy-link')) $('#privacy-link').onclick = openHow;
   document.addEventListener('click', e => { if (e.target.closest('.open-privacy')) openHow(); });
-  if (location.hash === '#whats-new') openWhatsNew();
   if (['#how', '#db-coverage', '#privacy'].includes(location.hash)) $('#how').open = true;
   setupViewer();
   setupDownloads();
